@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { ADMIN_TOKEN_SAVED_EVENT, ingestApi, titlesApi } from "../api/client";
+import { ingestApi, titlesApi } from "../api/client";
 import { Badge } from "../components/Badge";
 import type {
   IngestJob,
@@ -51,12 +51,6 @@ export function IngestPage() {
 
   useEffect(() => {
     void load();
-  }, [load]);
-
-  useEffect(() => {
-    const retry = () => void load();
-    window.addEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
-    return () => window.removeEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
   }, [load]);
 
   const titleMap = useMemo(

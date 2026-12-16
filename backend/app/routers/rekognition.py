@@ -3,7 +3,6 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.database import get_db
 from app.deps import require_admin_token, require_consumer_secret
 from app.schemas.rekognition import (
@@ -49,14 +48,6 @@ def analyze_asset(
     db: Session = Depends(get_db),
     _: None = Depends(require_admin_token),
 ):
-    # This endpoint incurs AWS cost, so refuse to run it wide-open: require ADMIN_API_KEY to
-    # be configured (require_admin_token then enforces the header match).
-    if not (settings.admin_api_key or "").strip():
-        raise HTTPException(
-            status_code=503,
-            detail="Set ADMIN_API_KEY to enable Rekognition analyze (this endpoint incurs AWS cost).",
-        )
-
     asset = media_service.get_asset(db, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
@@ -169,12 +160,7 @@ def consume(_: None = Depends(require_consumer_secret)):
 
 @router.post("/rekognition/drain", response_model=ConsumeResponse)
 def manual_drain(_: None = Depends(require_admin_token)):
-    """Manual 'Drain now' for the UI — admin-token protected (not the cron secret)."""
-    if not (settings.admin_api_key or "").strip():
-        raise HTTPException(
-            status_code=503,
-            detail="Set ADMIN_API_KEY to enable the manual drain.",
-        )
+    """Manual 'Drain now' for the UI. The scheduled consumer still uses its own secret."""
     try:
         result = drain_queue(max_batches=3)
     except ConsumerConfigError as exc:

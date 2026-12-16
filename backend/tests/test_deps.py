@@ -1,26 +1,15 @@
 from unittest.mock import patch
 
-import pytest
-from fastapi import HTTPException
-
 from app.config import settings
 from app.deps import require_admin_token
 from app.routers import ingest, storage, titles
 
 
-def test_admin_token_fails_closed_when_not_configured():
+def test_admin_token_is_not_required():
     with patch.object(settings, "admin_api_key", None):
-        with pytest.raises(HTTPException) as exc:
-            require_admin_token(None)
-    assert exc.value.status_code == 503
-
-
-def test_admin_token_requires_matching_header():
+        require_admin_token()
     with patch.object(settings, "admin_api_key", "admin-secret"):
-        with pytest.raises(HTTPException) as exc:
-            require_admin_token("wrong")
-        assert exc.value.status_code == 403
-        require_admin_token("admin-secret")
+        require_admin_token()
 
 
 def _requires_admin(route) -> bool:

@@ -48,14 +48,6 @@ const REQUEST_TIMEOUT_MS = IS_PROD ? 90000 : 30000;
 const WAKE_ATTEMPT_TIMEOUT_MS = IS_PROD ? 12000 : 8000;
 const WAKE_POLL_INTERVAL_MS = 2000;
 const WAKE_MAX_ATTEMPTS = IS_PROD ? 25 : 8;
-const BUILD_TIME_ADMIN_API_KEY = import.meta.env.DEV
-  ? (import.meta.env.VITE_ADMIN_API_KEY as string | undefined)?.trim()
-  : undefined;
-const ADMIN_API_KEY_STORAGE_KEY = "relay.adminApiKey";
-export const ADMIN_TOKEN_REQUIRED_EVENT = "relay:admin-token-required";
-export const ADMIN_TOKEN_SAVED_EVENT = "relay:admin-token-saved";
-let memoryAdminApiKey = "";
-
 function rootUrl(path: string): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   return API_BASE ? `${API_BASE}${normalized}` : normalized;
@@ -135,36 +127,6 @@ export function ensureApiWarm(): Promise<ApiHealth> {
   return warmPromise;
 }
 
-export function getAdminApiKey(): string {
-  try {
-    return (
-      sessionStorage.getItem(ADMIN_API_KEY_STORAGE_KEY)?.trim() ||
-      memoryAdminApiKey ||
-      BUILD_TIME_ADMIN_API_KEY ||
-      ""
-    );
-  } catch {
-    return memoryAdminApiKey || BUILD_TIME_ADMIN_API_KEY || "";
-  }
-}
-
-export function setAdminApiKey(token: string): void {
-  const value = token.trim();
-  memoryAdminApiKey = value;
-  try {
-    if (value) {
-      sessionStorage.setItem(ADMIN_API_KEY_STORAGE_KEY, value);
-    } else {
-      sessionStorage.removeItem(ADMIN_API_KEY_STORAGE_KEY);
-    }
-  } catch {
-    // The in-memory value remains available for this page session.
-  }
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new Event(ADMIN_TOKEN_SAVED_EVENT));
-  }
-}
-
 function isArtworkRouteDatabaseError(message: string): boolean {
   const text = message.toLowerCase();
   return (
@@ -202,10 +164,6 @@ function buildHeaders(init?: RequestInit): HeadersInit {
   // Do not set Content-Type on GET — it triggers CORS preflight and breaks Amplify → Render.
   if (hasBody && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
-  }
-  const adminApiKey = getAdminApiKey();
-  if (adminApiKey && method !== "GET" && method !== "HEAD") {
-    headers.set("X-Admin-Token", adminApiKey);
   }
   return headers;
 }
@@ -275,9 +233,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         "API route not found. Redeploy Render from latest main and verify /api/v1 is live."
       );
     }
-    if (res.status === 403 && detail.toLowerCase().includes("admin token")) {
-      window.dispatchEvent(new Event(ADMIN_TOKEN_REQUIRED_EVENT));
-    }
     throw new Error(formatApiError(path, res.status, detail));
   }
   if (res.status === 204) return undefined as T;
@@ -318,10 +273,6 @@ function formatApiError(path: string, status: number, detail: string): string {
     return API_BASE
       ? "API is waking up (free Render hosting can take ~30s). Wait a moment and click Retry."
       : "API is unavailable. If developing locally, run ./scripts/start-backend.sh.";
-  }
-
-  if (status === 403 && lower.includes("admin token")) {
-    return "Admin API key required. Enter the ADMIN_API_KEY from Render, then retry.";
   }
 
   if (
@@ -684,12 +635,7 @@ export const deliveryApi = {
 };
 
 function adminProtectedRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  const adminApiKey = getAdminApiKey();
-  if (adminApiKey) {
-    headers.set("X-Admin-Token", adminApiKey);
-  }
-  return requestWithRetry<T>(path, { ...init, headers });
+  return requestWithRetry<T>(path, init);
 }
 
 async function storageMutationRequest<T>(

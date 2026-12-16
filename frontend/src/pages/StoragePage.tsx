@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ExternalLink, Pencil, Trash2 } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
-import { ADMIN_TOKEN_SAVED_EVENT, storageApi } from "../api/client";
+import { storageApi } from "../api/client";
 import type { StorageBrowse, StorageConfig, StorageObject } from "../types";
 
 const IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp"]);
@@ -91,12 +91,6 @@ export function StoragePage() {
   useEffect(() => {
     void loadBrowse(requestedPrefix);
   }, [loadBrowse, requestedPrefix]);
-
-  useEffect(() => {
-    const retry = () => void loadBrowse(prefix);
-    window.addEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
-    return () => window.removeEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
-  }, [loadBrowse, prefix]);
 
   const openFolder = (nextPrefix: string) => {
     if (mutating || loading) return;

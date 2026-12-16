@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type InputHTMLAttributes } from "react";
 import { CheckCircle2, FileUp, FolderUp, Loader2, Upload, XCircle } from "lucide-react";
 import { Link } from "react-router-dom";
-import { ADMIN_TOKEN_SAVED_EVENT, storageApi } from "../api/client";
+import { storageApi } from "../api/client";
 import { PageHeader } from "../components/ui/PageHeader";
 import type { StorageConfig } from "../types";
 import {
@@ -140,12 +140,6 @@ export function UploadPage() {
   }, []);
 
   useEffect(() => loadConfig(), [loadConfig]);
-
-  useEffect(() => {
-    const retry = () => loadConfig();
-    window.addEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
-    return () => window.removeEventListener(ADMIN_TOKEN_SAVED_EVENT, retry);
-  }, [loadConfig]);
 
   const updateItem = useCallback((id: string, patch: Partial<UploadItem>) => {
     setItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));

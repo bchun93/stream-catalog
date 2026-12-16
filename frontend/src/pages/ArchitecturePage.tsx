@@ -48,40 +48,35 @@ const FLOWS = [
   {
     name: "Catalog CRUD",
     path: "UI → /api/v1/titles · /assets → Postgres",
-    detail: "List and view are unauthenticated. Create, update, and delete require the admin token.",
+    detail: "List, view, create, update, and delete are open to anyone who can reach the API.",
   },
   {
     name: "Metadata import",
     path: "UI → /api/v1/metadata → TMDB → title write",
-    detail: "Search and preview pull TMDB. Applying a hierarchy writes titles with the admin token.",
+    detail: "Search and preview pull TMDB. Applying a hierarchy writes titles.",
   },
   {
     name: "S3 ingest / upload",
     path: "UI → /api/v1/storage · /ingest → S3",
-    detail: "Browse, upload, and ingest jobs use the admin token.",
+    detail: "Browse, upload, and ingest jobs are open to anyone who can reach the API.",
   },
   {
     name: "MEC delivery",
     path: "UI → generate package → XML in S3",
-    detail: "Package records live in Postgres. Generating MEC XML requires the admin token and writes to the ingest bucket.",
+    detail: "Package records live in Postgres. Generating MEC XML writes to the ingest bucket.",
   },
   {
     name: "Rekognition QC",
     path: "UI → analyze → Rekognition → SNS/SQS → consumer → DynamoDB",
-    detail: "Analyze and drain require the admin token. The scheduled consumer uses a separate secret.",
+    detail: "Analyze and manual drain are open. The scheduled consumer uses a separate secret.",
   },
 ] as const;
 
 const AUTH_TIERS = [
   {
-    tier: "Public reads",
+    tier: "Open",
     header: "none",
-    protects: "List and get titles, assets, metadata search, delivery profiles",
-  },
-  {
-    tier: "Admin",
-    header: "X-Admin-Token",
-    protects: "Catalog mutations, S3 browse/upload, ingest jobs, artwork AI, Rekognition analyze / drain",
+    protects: "Catalog reads and edits, S3 browse and upload, ingest, artwork AI, Rekognition analyze and manual drain",
   },
   {
     tier: "Rekognition consumer",
