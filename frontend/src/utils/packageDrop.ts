@@ -8,11 +8,12 @@ export interface DroppedPackage {
   files: PackageFile[];
 }
 
-const NOISE_NAMES = new Set([".DS_Store", "Thumbs.db"]);
+const NOISE_NAMES = new Set([".ds_store", "thumbs.db"]);
 
 export function isPackageNoise(relativePath: string): boolean {
   return relativePath.split("/").some((part) => {
-    return NOISE_NAMES.has(part) || part === "__MACOSX" || part.startsWith(".");
+    const lower = part.toLowerCase();
+    return NOISE_NAMES.has(lower) || lower === "__macosx" || part.startsWith(".");
   });
 }
 

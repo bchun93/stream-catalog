@@ -146,7 +146,8 @@ PACKAGE_MAX_TOTAL_BYTES = 5 * 1024 * 1024 * 1024 * 1024
 PACKAGE_SINGLE_PUT_MAX = 64 * 1024 * 1024
 PACKAGE_URL_TTL = 6 * 60 * 60
 _PACKAGE_MIN_PART = 8 * 1024 * 1024
-_PACKAGE_TARGET_PARTS = 100
+_PACKAGE_PART = 64 * 1024 * 1024
+_S3_MAX_PARTS_PER_OBJECT = 10_000
 _S3_MAX_PART = 5 * 1024 * 1024 * 1024
 _S3_MAX_OBJECT = 5 * 1024 * 1024 * 1024 * 1024
 _PACKAGE_MAX_DEPTH = 16
@@ -160,12 +161,15 @@ def normalize_package_relative_path(path: str) -> str:
         raise PackageInputError("Each package file needs a relative path.")
     parts: list[str] = []
     for part in text.split("/"):
-        if part in {"", ".", ".."} or part.startswith(".") or any(ord(char) < 32 for char in part):
+        if (
+            part in {"", ".", ".."}
+            or part.startswith(".")
+            or any(ord(char) < 32 for char in part)
+        ):
             raise PackageInputError(f"Package path contains an invalid segment: {text}")
-        cleaned = _FILENAME_SAFE.sub("_", part).strip("._")
-        if not cleaned:
-            raise PackageInputError(f"Package path contains an invalid segment: {text}")
-        parts.append(cleaned)
+        # Keep spaces and Unicode. S3 keys allow them, and rewriting them
+        # collapses distinct files such as "a b.txt" and "a_b.txt".
+        parts.append(part)
     if len(parts) > _PACKAGE_MAX_DEPTH:
         raise PackageInputError("Package path is too deep.")
     joined = "/".join(parts)
@@ -445,11 +449,12 @@ class S3PackageUpload:
 
 
 def _package_part_size(size_bytes: int) -> int:
-    raw = max(_PACKAGE_MIN_PART, (size_bytes + _PACKAGE_TARGET_PARTS - 1) // _PACKAGE_TARGET_PARTS)
+    """Prefer 64 MiB parts. Grow only so the object stays within 10,000 parts."""
+    needed = (size_bytes + _S3_MAX_PARTS_PER_OBJECT - 1) // _S3_MAX_PARTS_PER_OBJECT
+    raw = max(_PACKAGE_PART, needed)
     megabyte = 1024 * 1024
     rounded = ((raw + megabyte - 1) // megabyte) * megabyte
-    # S3 rejects any part larger than 5 GiB. Bigger masters use more parts.
-    return min(rounded, _S3_MAX_PART)
+    return min(max(rounded, _PACKAGE_MIN_PART), _S3_MAX_PART)
 
 
 def presign_package_upload(
@@ -493,11 +498,12 @@ def presign_package_upload(
     client = s3_client()
     bucket = required_bucket()
     uploads: list[S3PackageFileUpload] = []
-    for source_path, normalized, key, content_type, size_bytes in planned:
-        name = normalized.rpartition("/")[2]
-        if size_bytes > PACKAGE_SINGLE_PUT_MAX:
-            uploads.append(
-                _presign_multipart_file(
+    created_uploads: list[tuple[str, str]] = []
+    try:
+        for source_path, normalized, key, content_type, size_bytes in planned:
+            name = normalized.rpartition("/")[2]
+            if size_bytes > PACKAGE_SINGLE_PUT_MAX:
+                multipart = _presign_multipart_file(
                     client=client,
                     bucket=bucket,
                     key=key,
@@ -508,28 +514,41 @@ def presign_package_upload(
                     size_bytes=size_bytes,
                     expires_in=expires_in,
                 )
+                if multipart.upload_id:
+                    created_uploads.append((multipart.key, multipart.upload_id))
+                uploads.append(multipart)
+                continue
+            single = presign_upload(
+                relative_prefix="",
+                filename=name,
+                content_type=content_type,
+                expires_in=expires_in,
+                client=client,
+                content_length=size_bytes,
+                managed_key=key,
             )
-            continue
-        single = presign_upload(
-            relative_prefix="",
-            filename=name,
-            content_type=content_type,
-            expires_in=expires_in,
-            client=client,
-            content_length=size_bytes,
-            managed_key=key,
-        )
-        uploads.append(
-            S3PackageFileUpload(
-                source_path=source_path,
-                relative_path=normalized,
-                key=single.key,
-                storage_uri=single.storage_uri,
-                method=single.method,
-                headers=single.headers,
-                upload_url=single.upload_url,
+            uploads.append(
+                S3PackageFileUpload(
+                    source_path=source_path,
+                    relative_path=normalized,
+                    key=single.key,
+                    storage_uri=single.storage_uri,
+                    method=single.method,
+                    headers=single.headers,
+                    upload_url=single.upload_url,
+                )
             )
-        )
+    except Exception:
+        for created_key, upload_id in created_uploads:
+            try:
+                client.abort_multipart_upload(
+                    Bucket=bucket,
+                    Key=created_key,
+                    UploadId=upload_id,
+                )
+            except Exception:
+                logger.exception("Failed to abort package multipart %s", created_key)
+        raise
     prefix_key = joined_prefix(folder).rstrip("/")
     return S3PackageUpload(
         package_name=folder,
@@ -557,25 +576,32 @@ def _presign_multipart_file(
     upload_id = created["UploadId"]
     part_size = _package_part_size(size_bytes)
     parts: list[S3UploadPart] = []
-    start = 0
-    number = 1
-    while start < size_bytes:
-        end = min(start + part_size, size_bytes)
-        url = client.generate_presigned_url(
-            "upload_part",
-            Params={
-                "Bucket": bucket,
-                "Key": key,
-                "UploadId": upload_id,
-                "PartNumber": number,
-                "ContentLength": end - start,
-            },
-            ExpiresIn=expires_in,
-            HttpMethod="PUT",
-        )
-        parts.append(S3UploadPart(number, url, start, end))
-        start = end
-        number += 1
+    try:
+        start = 0
+        number = 1
+        while start < size_bytes:
+            end = min(start + part_size, size_bytes)
+            url = client.generate_presigned_url(
+                "upload_part",
+                Params={
+                    "Bucket": bucket,
+                    "Key": key,
+                    "UploadId": upload_id,
+                    "PartNumber": number,
+                    "ContentLength": end - start,
+                },
+                ExpiresIn=expires_in,
+                HttpMethod="PUT",
+            )
+            parts.append(S3UploadPart(number, url, start, end))
+            start = end
+            number += 1
+    except Exception:
+        try:
+            client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+        except Exception:
+            logger.exception("Failed to abort package multipart %s", key)
+        raise
     return S3PackageFileUpload(
         source_path=source_path,
         relative_path=relative_path,

@@ -30,6 +30,7 @@ describe("packageFromBrowserFiles", () => {
 
   it("treats macOS junk as noise", () => {
     expect(isPackageNoise("video/._master.mov")).toBe(true);
+    expect(isPackageNoise("video/thumbs.db")).toBe(true);
     expect(isPackageNoise("video/master.mov")).toBe(false);
   });
 });

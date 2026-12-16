@@ -32,7 +32,7 @@ function previewKind(name: string): "image" | "video" | "audio" | "other" {
 }
 
 export function StoragePage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const previewRequestRef = useRef(0);
@@ -74,7 +74,7 @@ export function StoragePage() {
     try {
       const [loadedConfig, loadedBrowse] = await Promise.all([
         storageApi.getConfig(),
-        storageApi.browse(nextPrefix),
+        storageApi.browse(nextPrefix, 1000),
       ]);
       setConfig(loadedConfig);
       setBrowse(loadedBrowse);
@@ -100,7 +100,8 @@ export function StoragePage() {
 
   const openFolder = (nextPrefix: string) => {
     if (mutating || loading) return;
-    void loadBrowse(nextPrefix);
+    if (nextPrefix) setSearchParams({ prefix: nextPrefix });
+    else setSearchParams({});
   };
 
   const selectObject = async (object: StorageObject) => {

@@ -56,6 +56,39 @@ function uniqueUploadFilename(name: string): string {
   return `${base}-${stamp}-${rand}${ext}`;
 }
 
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function putWithRetry(url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal.aborted) throw new DOMException("Upload cancelled", "AbortError");
+    try {
+      const response = await fetch(url, { ...init, signal });
+      if (response.ok) return response;
+      const error = new Error(`Upload failed (${response.status})`);
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) throw error;
+      last = error;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      if (error instanceof Error && /^Upload failed \(4/.test(error.message)) throw error;
+      last = error;
+    }
+    if (attempt < 2) await sleep(400 * (attempt + 1));
+  }
+  throw last instanceof Error ? last : new Error("Upload failed");
+}
+
+function uploadErrorMessage(error: unknown): string {
+  if (error instanceof DOMException && error.name === "AbortError") return "Upload cancelled";
+  return error instanceof Error ? error.message : "Upload failed";
+}
+
+function objectAlreadyExists(error: unknown): boolean {
+  return error instanceof Error && error.message.toLowerCase().includes("already exists");
+}
+
 async function mapPool<T>(
   items: T[],
   limit: number,
@@ -77,6 +110,7 @@ export function UploadPage() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const uploadingRef = useRef(false);
+  const cancelRef = useRef<AbortController | null>(null);
   const [config, setConfig] = useState<StorageConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -208,6 +242,8 @@ export function UploadPage() {
       }
       uploadingRef.current = true;
       setUploading(true);
+      const controller = new AbortController();
+      cancelRef.current = controller;
       const queued = dropped.map((pkg) => ({
         id: `${pkg.packageName}-${crypto.randomUUID()}`,
         name: pkg.packageName,
@@ -223,8 +259,9 @@ export function UploadPage() {
       try {
         for (const pkg of queued) {
           updatePackage(pkg.id, { status: "uploading" });
+          let presigned;
           try {
-            const presigned = await storageApi.presignPackage({
+            presigned = await storageApi.presignPackage({
               package_name: pkg.name,
               files: pkg.source.files.map((item) => ({
                 relative_path: item.relativePath,
@@ -232,16 +269,36 @@ export function UploadPage() {
                 size_bytes: item.file.size,
               })),
             });
-            updatePackage(pkg.id, {
-              prefix: presigned.prefix,
-              storageUri: presigned.storage_uri,
-            });
+          } catch (error) {
+            const message = uploadErrorMessage(error);
+            updatePackage(pkg.id, { status: "error", error: message });
+            for (const file of pkg.source.files) {
+              updatePackageFile(pkg.id, file.relativePath, { status: "error", error: message });
+            }
+            continue;
+          }
+          updatePackage(pkg.id, {
+            prefix: presigned.prefix,
+            storageUri: presigned.storage_uri,
+          });
+          try {
             await mapPool(presigned.files, PACKAGE_UPLOAD_CONCURRENCY, async (target) => {
               const source = pkg.source.files.find(
                 (item) => item.relativePath === target.source_path
               );
               if (!source) {
-                throw new Error(`Missing local file for ${target.source_path}`);
+                updatePackageFile(pkg.id, target.source_path, {
+                  status: "error",
+                  error: `Missing local file for ${target.source_path}`,
+                });
+                return;
+              }
+              if (controller.signal.aborted) {
+                updatePackageFile(pkg.id, source.relativePath, {
+                  status: "error",
+                  error: "Upload cancelled",
+                });
+                return;
               }
               updatePackageFile(pkg.id, source.relativePath, { status: "uploading" });
               try {
@@ -249,13 +306,11 @@ export function UploadPage() {
                   const completed: { part_number: number; etag: string }[] = [];
                   try {
                     for (const part of target.parts) {
-                      const response = await fetch(part.upload_url, {
-                        method: "PUT",
-                        body: source.file.slice(part.byte_start, part.byte_end),
-                      });
-                      if (!response.ok) {
-                        throw new Error(`Upload failed (${response.status})`);
-                      }
+                      const response = await putWithRetry(
+                        part.upload_url,
+                        { method: "PUT", body: source.file.slice(part.byte_start, part.byte_end) },
+                        controller.signal
+                      );
                       const etag = response.headers.get("ETag");
                       if (!etag) {
                         throw new Error(
@@ -270,6 +325,10 @@ export function UploadPage() {
                       parts: completed,
                     });
                   } catch (error) {
+                    if (objectAlreadyExists(error)) {
+                      updatePackageFile(pkg.id, source.relativePath, { status: "done" });
+                      return;
+                    }
                     await storageApi
                       .abortPackageUpload({ key: target.key, upload_id: target.upload_id })
                       .catch(() => undefined);
@@ -277,31 +336,29 @@ export function UploadPage() {
                   }
                 } else {
                   if (!target.upload_url) throw new Error("Missing upload URL");
-                  const response = await fetch(target.upload_url, {
-                    method: target.method,
-                    headers: target.headers,
-                    body: source.file,
-                  });
-                  if (!response.ok) {
-                    throw new Error(`Upload failed (${response.status})`);
-                  }
+                  await putWithRetry(
+                    target.upload_url,
+                    { method: target.method, headers: target.headers, body: source.file },
+                    controller.signal
+                  );
                 }
                 updatePackageFile(pkg.id, source.relativePath, { status: "done" });
               } catch (error) {
                 updatePackageFile(pkg.id, source.relativePath, {
                   status: "error",
-                  error: error instanceof Error ? error.message : "Upload failed",
+                  error: uploadErrorMessage(error),
                 });
               }
             });
           } catch (error) {
             updatePackage(pkg.id, {
               status: "error",
-              error: error instanceof Error ? error.message : "Package upload failed",
+              error: uploadErrorMessage(error),
             });
           }
         }
       } finally {
+        cancelRef.current = null;
         uploadingRef.current = false;
         setUploading(false);
         if (folderInputRef.current) folderInputRef.current.value = "";
@@ -362,6 +419,7 @@ export function UploadPage() {
           void uploadPackages([fromPicker]);
           return;
         }
+        setDropError(null);
         handleFiles(looseFiles);
       })
       .catch((error: unknown) => {
@@ -422,6 +480,11 @@ export function UploadPage() {
           <Upload size={16} aria-hidden />
           Upload individual files
         </button>
+        {uploading && (
+          <button type="button" className="btn btn-ghost" onClick={() => cancelRef.current?.abort()}>
+            Cancel upload
+          </button>
+        )}
       </div>
 
       <input
@@ -493,7 +556,7 @@ export function UploadPage() {
                         </li>
                       ))}
                     </ul>
-                    {pkg.status === "done" && pkg.prefix && (
+                    {pkg.prefix && done > 0 && (
                       <div className="upload-queue-actions">
                         <Link className="btn btn-subtle" to={`/storage?prefix=${encodeURIComponent(pkg.prefix)}`}>
                           Open in S3 browser
