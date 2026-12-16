@@ -26,6 +26,9 @@ def test_normalize_package_path_keeps_nested_files():
         "a/../b.mov",
         ".env",
         "video/.secret.mov",
+        "video/file\u200b.txt",
+        "video/．．",
+        "foo／secret.txt",
     ],
 )
 def test_normalize_package_path_rejects_traversal(path: str):

@@ -4,6 +4,7 @@ import os
 import re
 import hmac
 import sys
+import unicodedata
 from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -154,18 +155,30 @@ _PACKAGE_MAX_DEPTH = 16
 _PACKAGE_MAX_PATH = 512
 
 
+def _package_segment_is_safe(part: str) -> bool:
+    if not part or part in {".", ".."} or part.startswith("."):
+        return False
+    for char in part:
+        category = unicodedata.category(char)
+        if category.startswith("C") or category in {"Zl", "Zp"}:
+            return False
+    folded = unicodedata.normalize("NFKC", part)
+    return not (
+        "/" in folded
+        or "\\" in folded
+        or folded in {".", ".."}
+        or folded.startswith(".")
+    )
+
+
 def normalize_package_relative_path(path: str) -> str:
     """Turn a browser-relative path into safe S3 key segments. Rejects traversal."""
-    text = (path or "").replace("\\", "/").strip()
+    text = unicodedata.normalize("NFC", (path or "").replace("\\", "/").strip())
     if not text or text.startswith("/") or text.endswith("/"):
         raise PackageInputError("Each package file needs a relative path.")
     parts: list[str] = []
     for part in text.split("/"):
-        if (
-            part in {"", ".", ".."}
-            or part.startswith(".")
-            or any(ord(char) < 32 for char in part)
-        ):
+        if not _package_segment_is_safe(part):
             raise PackageInputError(f"Package path contains an invalid segment: {text}")
         # Keep spaces and Unicode. S3 keys allow them, and rewriting them
         # collapses distinct files such as "a b.txt" and "a_b.txt".
