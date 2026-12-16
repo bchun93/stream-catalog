@@ -5,6 +5,12 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 
 from app.deps import require_admin_token
 from app.schemas.storage import (
+    PackageAbortRequest,
+    PackageCompleteRequest,
+    PackageFilePresignRead,
+    PackagePresignRead,
+    PackagePresignRequest,
+    PackageUploadPartRead,
     StorageBrowseRead,
     StorageConfigRead,
     StorageFolderRead,
@@ -108,6 +114,102 @@ def presign_upload(
     )
 
 
+@router.post("/presign-package", response_model=PackagePresignRead)
+def presign_package(
+    payload: PackagePresignRequest,
+    _: None = Depends(require_admin_token),
+):
+    try:
+        result = s3_service.presign_package_upload(
+            package_name=payload.package_name,
+            files=[
+                (item.relative_path, item.content_type, item.size_bytes)
+                for item in payload.files
+            ],
+        )
+    except s3_service.PackageInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("presign_package failed")
+        raise HTTPException(status_code=503, detail="S3 package presign failed.") from exc
+    return PackagePresignRead(
+        package_name=result.package_name,
+        prefix=result.prefix,
+        storage_uri=result.storage_uri,
+        files=[
+            PackageFilePresignRead(
+                source_path=item.source_path,
+                relative_path=item.relative_path,
+                key=item.key,
+                storage_uri=item.storage_uri,
+                upload_url=item.upload_url,
+                method=item.method,
+                headers=item.headers,
+                upload_id=item.upload_id,
+                parts=[
+                    PackageUploadPartRead(
+                        part_number=part.part_number,
+                        upload_url=part.upload_url,
+                        byte_start=part.byte_start,
+                        byte_end=part.byte_end,
+                    )
+                    for part in item.parts
+                ]
+                if item.parts
+                else None,
+            )
+            for item in result.files
+        ],
+    )
+
+
+@router.post("/package-upload/complete")
+def complete_package_upload(
+    payload: PackageCompleteRequest,
+    _: None = Depends(require_admin_token),
+):
+    try:
+        uri = s3_service.complete_package_upload(
+            payload.key,
+            payload.upload_id,
+            [(part.part_number, part.etag) for part in payload.parts],
+        )
+    except s3_service.PackageInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ClientError as exc:
+        _raise_package_conflict(exc)
+    except Exception as exc:
+        logger.exception("complete_package_upload failed")
+        raise HTTPException(status_code=503, detail="S3 package complete failed.") from exc
+    return {"storage_uri": uri}
+
+
+@router.post("/package-upload/abort", status_code=204)
+def abort_package_upload(
+    payload: PackageAbortRequest,
+    _: None = Depends(require_admin_token),
+):
+    try:
+        s3_service.abort_package_upload(payload.key, payload.upload_id)
+    except s3_service.PackageInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("abort_package_upload failed")
+        raise HTTPException(status_code=503, detail="S3 package abort failed.") from exc
+
+
 @router.get("/presign-download", response_model=StoragePresignDownloadRead)
 def presign_download(
     key: str = Query(..., min_length=1),
@@ -127,6 +229,17 @@ def presign_download(
         key=key,
         storage_uri=s3_service.storage_uri(key),
     )
+
+
+def _raise_package_conflict(exc: ClientError) -> None:
+    code = str(exc.response.get("Error", {}).get("Code", ""))
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if code in {"PreconditionFailed", "ConditionalRequestConflict"} or status in {409, 412}:
+        raise HTTPException(
+            status_code=409,
+            detail="That object already exists.",
+        ) from exc
+    raise HTTPException(status_code=503, detail="S3 package upload failed.") from exc
 
 
 def _raise_s3_mutation_error(operation: str, exc: ClientError) -> None:

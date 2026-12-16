@@ -466,6 +466,32 @@ export interface StoragePresignUpload {
   headers: Record<string, string>;
 }
 
+export interface PackageUploadPart {
+  part_number: number;
+  upload_url: string;
+  byte_start: number;
+  byte_end: number;
+}
+
+export interface PackageFilePresign {
+  source_path: string;
+  relative_path: string;
+  key: string;
+  storage_uri: string;
+  upload_url?: string | null;
+  method: string;
+  headers: Record<string, string>;
+  upload_id?: string | null;
+  parts?: PackageUploadPart[] | null;
+}
+
+export interface PackagePresign {
+  package_name: string;
+  prefix: string;
+  storage_uri: string;
+  files: PackageFilePresign[];
+}
+
 export interface StoragePresignDownload {
   download_url: string;
   key: string;

@@ -12,6 +12,7 @@ import type {
   MetadataConfig,
   MetadataDisplaySettings,
   MetadataSearchResult,
+  PackagePresign,
   PictureQcReport,
   RekognitionAnalyzeResponse,
   RekognitionConsumeResult,
@@ -752,6 +753,28 @@ export const storageApi = {
   },
   presignUpload: (body: { prefix?: string; filename: string; content_type?: string }) =>
     request<StoragePresignUpload>("/storage/presign-upload", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  presignPackage: (body: {
+    package_name: string;
+    files: { relative_path: string; content_type?: string; size_bytes: number }[];
+  }) =>
+    request<PackagePresign>("/storage/presign-package", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  completePackageUpload: (body: {
+    key: string;
+    upload_id: string;
+    parts: { part_number: number; etag: string }[];
+  }) =>
+    request<{ storage_uri: string }>("/storage/package-upload/complete", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  abortPackageUpload: (body: { key: string; upload_id: string }) =>
+    request<void>("/storage/package-upload/abort", {
       method: "POST",
       body: JSON.stringify(body),
     }),

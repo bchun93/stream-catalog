@@ -85,6 +85,26 @@ EOF
 echo "==> Applying CORS"
 aws_cli s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration "file://$CORS_FILE"
 
+echo "==> Aborting incomplete multipart uploads after 1 day"
+LIFECYCLE_FILE="$(mktemp)"
+EXISTING="$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" --output json 2>/dev/null || printf '%s\n' '{"Rules":[]}')"
+printf '%s' "$EXISTING" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+rules = [rule for rule in doc.get("Rules", []) if rule.get("ID") != "abort-incomplete-package-uploads"]
+rules.append({
+    "ID": "abort-incomplete-package-uploads",
+    "Status": "Enabled",
+    "Filter": {"Prefix": ""},
+    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+})
+json.dump({"Rules": rules}, sys.stdout)
+' >"$LIFECYCLE_FILE"
+aws_cli s3api put-bucket-lifecycle-configuration \
+  --bucket "$BUCKET" \
+  --lifecycle-configuration "file://$LIFECYCLE_FILE"
+rm -f "$LIFECYCLE_FILE"
+
 echo "==> Ensuring prefix folders exist"
 aws_cli s3api put-object --bucket "$BUCKET" --key "${S3_PREFIX}/" --body /dev/null 2>/dev/null || \
   printf '' | aws_cli s3 cp - "s3://${BUCKET}/${S3_PREFIX}/" 2>/dev/null || true

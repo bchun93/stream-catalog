@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ExternalLink, Pencil, Trash2 } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 
 import { ADMIN_TOKEN_SAVED_EVENT, storageApi } from "../api/client";
 import type { StorageBrowse, StorageConfig, StorageObject } from "../types";
@@ -31,6 +32,7 @@ function previewKind(name: string): "image" | "video" | "audio" | "other" {
 }
 
 export function StoragePage() {
+  const [searchParams] = useSearchParams();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const previewRequestRef = useRef(0);
@@ -84,9 +86,11 @@ export function StoragePage() {
     }
   }, []);
 
+  const requestedPrefix = searchParams.get("prefix") ?? "";
+
   useEffect(() => {
-    void loadBrowse("");
-  }, [loadBrowse]);
+    void loadBrowse(requestedPrefix);
+  }, [loadBrowse, requestedPrefix]);
 
   useEffect(() => {
     const retry = () => void loadBrowse(prefix);

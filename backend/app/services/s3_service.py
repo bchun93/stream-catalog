@@ -6,7 +6,7 @@ import hmac
 import sys
 from hashlib import sha256
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -134,6 +134,52 @@ def sanitize_filename(filename: str) -> str:
     base = os.path.basename((filename or "upload").strip()) or "upload"
     cleaned = _FILENAME_SAFE.sub("_", base).strip("._")
     return cleaned or "upload"
+
+
+class PackageInputError(ValueError):
+    """The package name or a relative path cannot be stored safely."""
+
+
+PACKAGE_MAX_FILES = 1000
+PACKAGE_MAX_PARTS = 10_000
+PACKAGE_MAX_TOTAL_BYTES = 5 * 1024 * 1024 * 1024 * 1024
+PACKAGE_SINGLE_PUT_MAX = 64 * 1024 * 1024
+PACKAGE_URL_TTL = 6 * 60 * 60
+_PACKAGE_MIN_PART = 8 * 1024 * 1024
+_PACKAGE_TARGET_PARTS = 100
+_S3_MAX_PART = 5 * 1024 * 1024 * 1024
+_S3_MAX_OBJECT = 5 * 1024 * 1024 * 1024 * 1024
+_PACKAGE_MAX_DEPTH = 16
+_PACKAGE_MAX_PATH = 512
+
+
+def normalize_package_relative_path(path: str) -> str:
+    """Turn a browser-relative path into safe S3 key segments. Rejects traversal."""
+    text = (path or "").replace("\\", "/").strip()
+    if not text or text.startswith("/") or text.endswith("/"):
+        raise PackageInputError("Each package file needs a relative path.")
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in {"", ".", ".."} or part.startswith(".") or any(ord(char) < 32 for char in part):
+            raise PackageInputError(f"Package path contains an invalid segment: {text}")
+        cleaned = _FILENAME_SAFE.sub("_", part).strip("._")
+        if not cleaned:
+            raise PackageInputError(f"Package path contains an invalid segment: {text}")
+        parts.append(cleaned)
+    if len(parts) > _PACKAGE_MAX_DEPTH:
+        raise PackageInputError("Package path is too deep.")
+    joined = "/".join(parts)
+    if len(joined) > _PACKAGE_MAX_PATH:
+        raise PackageInputError("Package path is too long.")
+    return joined
+
+
+def package_folder_name(package_name: str) -> str:
+    safe = sanitize_filename(package_name)
+    if safe == "upload" and not (package_name or "").strip():
+        safe = "package"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"{safe}-{stamp}-{os.urandom(3).hex()}"
 
 
 def _refresh_darwin_resolver() -> None:
@@ -308,26 +354,55 @@ def get_object_bytes(key: str) -> bytes:
     return body if isinstance(body, bytes) else bytes(body)
 
 
+def package_object_key(relative_prefix: str, filename: str) -> str:
+    """Build an ingest-root object key and reject anything outside that root."""
+    safe_name = sanitize_filename(filename)
+    base_prefix = joined_prefix(relative_prefix)
+    key = f"{base_prefix}{safe_name}" if base_prefix else safe_name
+    return validated_managed_object_key(key)
+
+
+def _package_part_count(size_bytes: int) -> int:
+    if size_bytes <= PACKAGE_SINGLE_PUT_MAX:
+        return 1
+    part_size = _package_part_size(size_bytes)
+    return (size_bytes + part_size - 1) // part_size
+
+
 def presign_upload(
     *,
     relative_prefix: str,
     filename: str,
     content_type: str | None = None,
     expires_in: int = 3600,
+    client: Any | None = None,
+    content_length: int | None = None,
+    managed_key: str | None = None,
 ) -> S3PresignUpload:
     safe_name = sanitize_filename(filename)
-    base_prefix = joined_prefix(relative_prefix)
-    key = f"{base_prefix}{safe_name}" if base_prefix else safe_name
+    if managed_key is None:
+        base_prefix = joined_prefix(relative_prefix)
+        key = f"{base_prefix}{safe_name}" if base_prefix else safe_name
+    else:
+        key = managed_key
     mime = content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
 
-    client = s3_client()
-    upload_url = client.generate_presigned_url(
+    s3 = client or s3_client()
+    params: dict[str, Any] = {
+        "Bucket": required_bucket(),
+        "Key": key,
+        "ContentType": mime,
+    }
+    headers = {"Content-Type": mime}
+    if content_length is not None:
+        # Signed so S3 rejects a different body size. Browsers forbid setting
+        # Content-Length themselves and send the body length automatically.
+        params["ContentLength"] = content_length
+        params["IfNoneMatch"] = "*"
+        headers["If-None-Match"] = "*"
+    upload_url = s3.generate_presigned_url(
         "put_object",
-        Params={
-            "Bucket": required_bucket(),
-            "Key": key,
-            "ContentType": mime,
-        },
+        Params=params,
         ExpiresIn=expires_in,
         HttpMethod="PUT",
     )
@@ -336,7 +411,209 @@ def presign_upload(
         storage_uri=storage_uri(key),
         upload_url=upload_url,
         method="PUT",
+        headers=headers,
+    )
+
+
+@dataclass
+class S3UploadPart:
+    part_number: int
+    upload_url: str
+    byte_start: int
+    byte_end: int
+
+
+@dataclass
+class S3PackageFileUpload:
+    source_path: str
+    relative_path: str
+    key: str
+    storage_uri: str
+    method: str
+    headers: dict[str, str]
+    upload_url: str | None = None
+    upload_id: str | None = None
+    parts: list[S3UploadPart] | None = None
+
+
+@dataclass
+class S3PackageUpload:
+    package_name: str
+    prefix: str
+    storage_uri: str
+    files: list[S3PackageFileUpload]
+
+
+def _package_part_size(size_bytes: int) -> int:
+    raw = max(_PACKAGE_MIN_PART, (size_bytes + _PACKAGE_TARGET_PARTS - 1) // _PACKAGE_TARGET_PARTS)
+    megabyte = 1024 * 1024
+    rounded = ((raw + megabyte - 1) // megabyte) * megabyte
+    # S3 rejects any part larger than 5 GiB. Bigger masters use more parts.
+    return min(rounded, _S3_MAX_PART)
+
+
+def presign_package_upload(
+    *,
+    package_name: str,
+    files: list[tuple[str, str | None, int]],
+    expires_in: int = PACKAGE_URL_TTL,
+) -> S3PackageUpload:
+    """Presign every file in one package folder, preserving relative paths."""
+    if not files:
+        raise PackageInputError("A package needs at least one file.")
+    if len(files) > PACKAGE_MAX_FILES:
+        raise PackageInputError(f"A package can contain at most {PACKAGE_MAX_FILES} files.")
+    folder = package_folder_name(package_name)
+    normalized_files: list[tuple[str, str, str | None, int]] = []
+    seen: set[str] = set()
+    for relative_path, content_type, size_bytes in files:
+        if size_bytes < 0:
+            raise PackageInputError(f"Package file has an invalid size: {relative_path}")
+        if size_bytes > _S3_MAX_OBJECT:
+            raise PackageInputError(f"Package file is larger than S3 allows: {relative_path}")
+        normalized = normalize_package_relative_path(relative_path)
+        if normalized in seen:
+            raise PackageInputError(f"Duplicate path in package: {normalized}")
+        seen.add(normalized)
+        normalized_files.append((relative_path, normalized, content_type, size_bytes))
+    planned: list[tuple[str, str, str, str | None, int]] = []
+    total_bytes = 0
+    total_parts = 0
+    for source_path, normalized, content_type, size_bytes in normalized_files:
+        parent, _, name = normalized.rpartition("/")
+        prefix = f"{folder}/{parent}" if parent else folder
+        key = package_object_key(prefix, name)
+        total_bytes += size_bytes
+        total_parts += _package_part_count(size_bytes)
+        if total_bytes > PACKAGE_MAX_TOTAL_BYTES:
+            raise PackageInputError("Package is larger than one drop allows.")
+        if total_parts > PACKAGE_MAX_PARTS:
+            raise PackageInputError("Package has too many upload parts for one drop.")
+        planned.append((source_path, normalized, key, content_type, size_bytes))
+    client = s3_client()
+    bucket = required_bucket()
+    uploads: list[S3PackageFileUpload] = []
+    for source_path, normalized, key, content_type, size_bytes in planned:
+        name = normalized.rpartition("/")[2]
+        if size_bytes > PACKAGE_SINGLE_PUT_MAX:
+            uploads.append(
+                _presign_multipart_file(
+                    client=client,
+                    bucket=bucket,
+                    key=key,
+                    filename=name,
+                    source_path=source_path,
+                    relative_path=normalized,
+                    content_type=content_type,
+                    size_bytes=size_bytes,
+                    expires_in=expires_in,
+                )
+            )
+            continue
+        single = presign_upload(
+            relative_prefix="",
+            filename=name,
+            content_type=content_type,
+            expires_in=expires_in,
+            client=client,
+            content_length=size_bytes,
+            managed_key=key,
+        )
+        uploads.append(
+            S3PackageFileUpload(
+                source_path=source_path,
+                relative_path=normalized,
+                key=single.key,
+                storage_uri=single.storage_uri,
+                method=single.method,
+                headers=single.headers,
+                upload_url=single.upload_url,
+            )
+        )
+    prefix_key = joined_prefix(folder).rstrip("/")
+    return S3PackageUpload(
+        package_name=folder,
+        prefix=folder,
+        storage_uri=storage_uri(prefix_key),
+        files=uploads,
+    )
+
+
+def _presign_multipart_file(
+    *,
+    client: Any,
+    bucket: str,
+    key: str,
+    filename: str,
+    source_path: str,
+    relative_path: str,
+    content_type: str | None,
+    size_bytes: int,
+    expires_in: int,
+) -> S3PackageFileUpload:
+    safe_name = sanitize_filename(filename)
+    mime = content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    created = client.create_multipart_upload(Bucket=bucket, Key=key, ContentType=mime)
+    upload_id = created["UploadId"]
+    part_size = _package_part_size(size_bytes)
+    parts: list[S3UploadPart] = []
+    start = 0
+    number = 1
+    while start < size_bytes:
+        end = min(start + part_size, size_bytes)
+        url = client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "PartNumber": number,
+                "ContentLength": end - start,
+            },
+            ExpiresIn=expires_in,
+            HttpMethod="PUT",
+        )
+        parts.append(S3UploadPart(number, url, start, end))
+        start = end
+        number += 1
+    return S3PackageFileUpload(
+        source_path=source_path,
+        relative_path=relative_path,
+        key=key,
+        storage_uri=storage_uri(key),
+        method="PUT",
         headers={"Content-Type": mime},
+        upload_id=upload_id,
+        parts=parts,
+    )
+
+
+def complete_package_upload(key: str, upload_id: str, parts: list[tuple[int, str]]) -> str:
+    managed = validated_managed_object_key(key)
+    if not upload_id.strip() or not parts:
+        raise PackageInputError("A completed multipart upload needs an id and parts.")
+    ordered = [
+        {"PartNumber": number, "ETag": etag}
+        for number, etag in sorted(parts, key=lambda item: item[0])
+    ]
+    s3_client().complete_multipart_upload(
+        Bucket=required_bucket(),
+        Key=managed,
+        UploadId=upload_id,
+        MultipartUpload={"Parts": ordered},
+        IfNoneMatch="*",
+    )
+    return storage_uri(managed)
+
+
+def abort_package_upload(key: str, upload_id: str) -> None:
+    managed = validated_managed_object_key(key)
+    if not upload_id.strip():
+        raise PackageInputError("A multipart upload id is required.")
+    s3_client().abort_multipart_upload(
+        Bucket=required_bucket(),
+        Key=managed,
+        UploadId=upload_id,
     )
 
 
