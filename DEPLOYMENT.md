@@ -80,7 +80,7 @@ For **Upload / S3** on Render, also set:
 | `AWS_SECRET_ACCESS_KEY` | Matching secret |
 | `S3_MUTATION_SECRET` | Random 32+ character server-only secret used to authenticate resumable rename state |
 | `AWS_REGION` | Bucket region (e.g. `ap-northeast-1`) |
-| `ADMIN_API_KEY` | Protects mutating catalog routes and S3 browse / upload / ingest |
+| `ADMIN_API_KEY` | Unused. Catalog edits, S3, and ingest no longer check it. Safe to delete from Render. |
 
 Without `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (or a working default AWS credential chain / instance role), Upload fails with a credentials error (botocore `Unable to locate credentials`, or Relay’s clearer “AWS credentials are not configured for S3” message).
 

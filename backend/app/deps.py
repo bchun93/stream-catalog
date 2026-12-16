@@ -12,29 +12,15 @@ def _token_matches(provided: str | None, expected: str) -> bool:
     return secrets.compare_digest(supplied, expected)
 
 
-def require_admin_token(x_admin_token: str | None = Header(default=None)) -> None:
-    """Privileged routes require a configured ADMIN_API_KEY and matching header."""
-    expected = (settings.admin_api_key or "").strip()
-    if not expected:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "ADMIN_API_KEY is required for privileged routes. "
-                "Set it in the service environment and restart the API."
-            ),
-        )
-    if not _token_matches(x_admin_token, expected):
-        raise HTTPException(
-            status_code=403,
-            detail="Missing or invalid admin token.",
-        )
+def require_admin_token() -> None:
+    """Catalog, S3, and ingest routes are open. No admin key is required."""
+    return None
 
 
 def require_consumer_secret(
     x_rekognition_consumer_secret: str | None = Header(default=None),
 ) -> None:
-    """Protect the SQS consumer endpoint. Unlike the optional admin token, this REQUIRES the
-    secret to be configured — a cost/AWS-touching endpoint must never be publicly callable."""
+    """Protect the SQS consumer endpoint. The secret must be configured."""
     expected = (settings.rekognition_consumer_secret or "").strip()
     if not expected:
         raise HTTPException(
