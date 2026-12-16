@@ -144,7 +144,7 @@ PACKAGE_MAX_FILES = 1000
 PACKAGE_MAX_PARTS = 10_000
 PACKAGE_MAX_TOTAL_BYTES = 5 * 1024 * 1024 * 1024 * 1024
 PACKAGE_SINGLE_PUT_MAX = 64 * 1024 * 1024
-PACKAGE_URL_TTL = 6 * 60 * 60
+PACKAGE_URL_TTL = 24 * 60 * 60
 _PACKAGE_MIN_PART = 8 * 1024 * 1024
 _PACKAGE_PART = 64 * 1024 * 1024
 _S3_MAX_PARTS_PER_OBJECT = 10_000
@@ -359,10 +359,19 @@ def get_object_bytes(key: str) -> bytes:
 
 
 def package_object_key(relative_prefix: str, filename: str) -> str:
-    """Build an ingest-root object key and reject anything outside that root."""
-    safe_name = sanitize_filename(filename)
+    """Build an ingest-root object key. The leaf is already normalized."""
+    name = filename.strip()
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or name.startswith(".")
+        or any(ord(char) < 32 for char in name)
+    ):
+        raise PackageInputError(f"Package path contains an invalid segment: {filename}")
     base_prefix = joined_prefix(relative_prefix)
-    key = f"{base_prefix}{safe_name}" if base_prefix else safe_name
+    key = f"{base_prefix}{name}" if base_prefix else name
     return validated_managed_object_key(key)
 
 
@@ -484,10 +493,14 @@ def presign_package_upload(
     planned: list[tuple[str, str, str, str | None, int]] = []
     total_bytes = 0
     total_parts = 0
+    seen_keys: set[str] = set()
     for source_path, normalized, content_type, size_bytes in normalized_files:
         parent, _, name = normalized.rpartition("/")
         prefix = f"{folder}/{parent}" if parent else folder
         key = package_object_key(prefix, name)
+        if key in seen_keys:
+            raise PackageInputError(f"Duplicate path in package: {normalized}")
+        seen_keys.add(key)
         total_bytes += size_bytes
         total_parts += _package_part_count(size_bytes)
         if total_bytes > PACKAGE_MAX_TOTAL_BYTES:

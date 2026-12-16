@@ -89,6 +89,29 @@ function objectAlreadyExists(error: unknown): boolean {
   return error instanceof Error && error.message.toLowerCase().includes("already exists");
 }
 
+function isRetryableComplete(error: unknown): boolean {
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  return /502|503|504|waking|unavailable|complete failed/.test(message);
+}
+
+async function completeWithRetry(body: {
+  key: string;
+  upload_id: string;
+  parts: { part_number: number; etag: string }[];
+}) {
+  let last: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await storageApi.completePackageUpload(body);
+    } catch (error) {
+      last = error;
+      if (!isRetryableComplete(error) || attempt === 2) throw error;
+      await sleep(400 * (attempt + 1));
+    }
+  }
+  throw last instanceof Error ? last : new Error("Upload failed");
+}
+
 async function mapPool<T>(
   items: T[],
   limit: number,
@@ -174,6 +197,8 @@ export function UploadPage() {
     async (files: File[]) => {
       if (!files.length || uploadingRef.current) return;
       uploadingRef.current = true;
+      const controller = new AbortController();
+      cancelRef.current = controller;
 
       const newItems: UploadItem[] = files.map((file) => ({
         id: `${file.name}-${file.size}-${file.lastModified}-${crypto.randomUUID()}`,
@@ -186,6 +211,10 @@ export function UploadPage() {
 
       try {
         for (const item of newItems) {
+          if (controller.signal.aborted) {
+            updateItem(item.id, { status: "error", error: "Upload cancelled" });
+            continue;
+          }
           updateItem(item.id, { status: "uploading", error: undefined });
           try {
             // Unique object key so re-drops of the same name do not silently overwrite.
@@ -199,6 +228,7 @@ export function UploadPage() {
               method: presigned.method,
               headers: presigned.headers,
               body: item.file,
+              signal: controller.signal,
             });
             if (!response.ok) {
               throw new Error(`Upload failed (${response.status})`);
@@ -208,14 +238,14 @@ export function UploadPage() {
               storageUri: presigned.storage_uri,
             });
           } catch (e) {
-            const message = e instanceof Error ? e.message : "Upload failed";
             updateItem(item.id, {
               status: "error",
-              error: message,
+              error: uploadErrorMessage(e),
             });
           }
         }
       } finally {
+        cancelRef.current = null;
         uploadingRef.current = false;
         setUploading(false);
         if (fileInputRef.current) fileInputRef.current.value = "";
@@ -275,6 +305,7 @@ export function UploadPage() {
             prefix: presigned.prefix,
             storageUri: presigned.storage_uri,
           });
+          const finishedUploadIds = new Set<string>();
           try {
             await mapPool(presigned.files, PACKAGE_UPLOAD_CONCURRENCY, async (target) => {
               const source = pkg.source.files.find(
@@ -313,13 +344,15 @@ export function UploadPage() {
                       }
                       completed.push({ part_number: part.part_number, etag });
                     }
-                    await storageApi.completePackageUpload({
+                    await completeWithRetry({
                       key: target.key,
                       upload_id: target.upload_id,
                       parts: completed,
                     });
+                    finishedUploadIds.add(target.upload_id);
                   } catch (error) {
                     if (objectAlreadyExists(error)) {
+                      finishedUploadIds.add(target.upload_id);
                       updatePackageFile(pkg.id, source.relativePath, { status: "done" });
                       return;
                     }
@@ -349,6 +382,18 @@ export function UploadPage() {
               status: "error",
               error: uploadErrorMessage(error),
             });
+          } finally {
+            if (controller.signal.aborted) {
+              await Promise.all(
+                presigned.files
+                  .filter((file) => file.upload_id && !finishedUploadIds.has(file.upload_id))
+                  .map((file) =>
+                    storageApi
+                      .abortPackageUpload({ key: file.key, upload_id: file.upload_id ?? "" })
+                      .catch(() => undefined)
+                  )
+              );
+            }
           }
         }
       } finally {

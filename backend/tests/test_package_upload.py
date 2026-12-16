@@ -49,20 +49,27 @@ def test_presign_package_keeps_the_tree_under_one_folder(configured_s3):
         result = s3_service.presign_package_upload(
             package_name="Acme PKG",
             files=[
-                ("video/master.mov", "video/quicktime", 12),
-                ("subs/en.srt", None, 4),
+                ("video/Feature Master.mov", "video/quicktime", 12),
+                ("subs/café.srt", None, 4),
+                ("a b.txt", None, 1),
+                ("a_b.txt", None, 1),
+                ("notes/日本語.txt", None, 2),
             ],
         )
 
     assert result.prefix == "Acme_PKG-1"
     assert result.storage_uri == "s3://bucket/deliveries/inbound/Acme_PKG-1"
-    assert [item.relative_path for item in result.files] == ["video/master.mov", "subs/en.srt"]
-    assert result.files[0].key == "deliveries/inbound/Acme_PKG-1/video/master.mov"
+    assert [item.key for item in result.files] == [
+        "deliveries/inbound/Acme_PKG-1/video/Feature Master.mov",
+        "deliveries/inbound/Acme_PKG-1/subs/café.srt",
+        "deliveries/inbound/Acme_PKG-1/a b.txt",
+        "deliveries/inbound/Acme_PKG-1/a_b.txt",
+        "deliveries/inbound/Acme_PKG-1/notes/日本語.txt",
+    ]
     assert result.files[0].upload_url
     assert result.files[0].parts is None
     assert result.files[0].headers["If-None-Match"] == "*"
     assert "Content-Length" not in result.files[0].headers
-    assert result.files[1].key == "deliveries/inbound/Acme_PKG-1/subs/en.srt"
 
 
 def test_presign_package_rejects_duplicate_paths(configured_s3):
