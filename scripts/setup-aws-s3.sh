@@ -87,7 +87,17 @@ aws_cli s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration "file://$C
 
 echo "==> Aborting incomplete multipart uploads after 1 day"
 LIFECYCLE_FILE="$(mktemp)"
-EXISTING="$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" --output json 2>/dev/null || printf '%s\n' '{"Rules":[]}')"
+LIFECYCLE_ERR="$(mktemp)"
+if EXISTING="$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" --output json 2>"$LIFECYCLE_ERR")"; then
+  :
+elif grep -q NoSuchLifecycleConfiguration "$LIFECYCLE_ERR"; then
+  EXISTING='{"Rules":[]}'
+else
+  cat "$LIFECYCLE_ERR" >&2
+  rm -f "$LIFECYCLE_FILE" "$LIFECYCLE_ERR"
+  exit 1
+fi
+rm -f "$LIFECYCLE_ERR"
 printf '%s' "$EXISTING" | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
@@ -98,7 +108,8 @@ rules.append({
     "Filter": {"Prefix": ""},
     "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
 })
-json.dump({"Rules": rules}, sys.stdout)
+doc["Rules"] = rules
+json.dump(doc, sys.stdout)
 ' >"$LIFECYCLE_FILE"
 aws_cli s3api put-bucket-lifecycle-configuration \
   --bucket "$BUCKET" \

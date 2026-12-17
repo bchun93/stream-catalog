@@ -36,6 +36,7 @@ export function StoragePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const previewRequestRef = useRef(0);
+  const browseRequestRef = useRef(0);
   const [config, setConfig] = useState<StorageConfig | null>(null);
   const [browse, setBrowse] = useState<StorageBrowse | null>(null);
   const [prefix, setPrefix] = useState("");
@@ -64,6 +65,7 @@ export function StoragePage() {
   }, [prefix]);
 
   const loadBrowse = useCallback(async (nextPrefix: string) => {
+    const requestId = ++browseRequestRef.current;
     previewRequestRef.current += 1;
     setError(null);
     setLoading(true);
@@ -76,13 +78,15 @@ export function StoragePage() {
         storageApi.getConfig(),
         storageApi.browse(nextPrefix, 1000),
       ]);
+      if (requestId !== browseRequestRef.current) return;
       setConfig(loadedConfig);
       setBrowse(loadedBrowse);
       setPrefix(nextPrefix);
     } catch (e) {
+      if (requestId !== browseRequestRef.current) return;
       setError(e instanceof Error ? e.message : "Failed to load bucket");
     } finally {
-      setLoading(false);
+      if (requestId === browseRequestRef.current) setLoading(false);
     }
   }, []);
 
@@ -319,7 +323,7 @@ export function StoragePage() {
             <button
               className="btn btn-ghost"
               disabled={loading || Boolean(mutating)}
-              onClick={() => void loadBrowse("")}
+              onClick={() => openFolder("")}
             >
               <ArrowLeft size={16} aria-hidden />
               Back to S3 root
@@ -364,7 +368,7 @@ export function StoragePage() {
               <p className="storage-muted mono">{bucketLabel}</p>
             </div>
             {browse?.truncated && (
-              <span className="storage-muted">Showing first 500 objects in this folder.</span>
+              <span className="storage-muted">Showing the first 1000 keys in this folder.</span>
             )}
           </div>
 
