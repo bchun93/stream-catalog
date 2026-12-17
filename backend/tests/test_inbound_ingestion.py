@@ -349,6 +349,24 @@ class InboundIngestionTests(unittest.TestCase):
         self.assertEqual(self.db.query(IngestionEvent).count(), 1)
         self.assertTrue(any(isinstance(call, tuple) and call[0] == "head" for call in client.calls))
 
+    def test_scan_of_a_failed_arrival_keeps_its_version(self):
+        registered = register_arrival(
+            self.db,
+            Arrival(BUCKET, f"{ROOT}/Pkg/a.txt", 1, None, "v1", "etag-1", "seq", "notification"),
+        )
+        registered.row.status = ArrivalStatus.FAILED
+        self.db.commit()
+        again = register_arrival(
+            self.db,
+            Arrival(BUCKET, f"{ROOT}/Pkg/a.txt", 1, None, None, "etag-1", None, "scan"),
+        )
+        self.db.commit()
+        self.assertFalse(again.created)
+        self.assertTrue(again.updated)
+        self.assertEqual(again.row.version_id, "v1")
+        self.assertEqual(again.row.status, ArrivalStatus.REGISTERED)
+        self.assertEqual(self.db.query(IngestionEvent).count(), 1)
+
     def test_missing_prefix_refuses_to_register(self):
         settings.ingest_s3_prefix = ""
         settings.aspera_drop_prefix = ""

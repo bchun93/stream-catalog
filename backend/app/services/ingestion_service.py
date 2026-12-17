@@ -130,8 +130,10 @@ def identity_key(
 ) -> str:
     version = normalize_version_id(version_id) or ""
     tag = normalize_etag(etag) or ""
-    if version or tag:
-        raw = f"obj\n{bucket}\n{object_key}\n{version}\n{tag}"
+    if tag:
+        raw = f"obj\n{bucket}\n{object_key}\n{tag}"
+    elif version:
+        raw = f"obj\n{bucket}\n{object_key}\n{version}"
     elif sequencer:
         raw = f"seq\n{bucket}\n{object_key}\n{sequencer}"
     else:
@@ -233,16 +235,47 @@ def _package_for(db: Session, folder: str | None, root: str) -> InboundPackage |
     return package
 
 
+def _remember_identity(row: IngestionEvent, item: Arrival) -> None:
+    """Fill version and sequencer onto a row that was stored before those values arrived."""
+    version = normalize_version_id(item.version_id)
+    if version and not row.version_id:
+        row.version_id = version
+    tag = normalize_etag(item.etag)
+    if tag and not row.etag:
+        row.etag = tag
+    if item.sequencer and not row.sequencer:
+        row.sequencer = item.sequencer
+    if tag or version or item.sequencer:
+        row.idempotency_key = identity_key(
+            bucket=row.bucket,
+            object_key=row.object_key,
+            version_id=row.version_id,
+            etag=row.etag,
+            sequencer=row.sequencer,
+        )
+
+
 def _fill(row: IngestionEvent, item: Arrival, package: InboundPackage | None) -> None:
     row.filename = _filename(item.object_key)
     row.storage_uri = storage_uri(item.object_key)
     row.size_bytes = item.size_bytes
     if item.event_time is not None:
         row.event_time = item.event_time
-    row.version_id = normalize_version_id(item.version_id)
-    row.etag = normalize_etag(item.etag)
+    version = normalize_version_id(item.version_id)
+    if version:
+        row.version_id = version
+    tag = normalize_etag(item.etag)
+    if tag:
+        row.etag = tag
     if item.sequencer:
         row.sequencer = item.sequencer
+    row.idempotency_key = identity_key(
+        bucket=item.bucket,
+        object_key=item.object_key,
+        version_id=row.version_id,
+        etag=row.etag,
+        sequencer=row.sequencer,
+    )
     row.source = item.source
     row.package_id = package.id if package is not None else None
     row.package = package
@@ -272,11 +305,7 @@ def register_arrival(db: Session, item: Arrival, *, refresh: bool = False) -> Re
     existing = _find_existing(db, item, idempotency)
     package = _package_for(db, place.folder, root)
     if existing is not None:
-        version = normalize_version_id(item.version_id)
-        if version and not existing.version_id:
-            existing.version_id = version
-        if item.sequencer and not existing.sequencer:
-            existing.sequencer = item.sequencer
+        _remember_identity(existing, item)
         if existing.status == ArrivalStatus.FAILED or refresh:
             _fill(existing, item, package)
             db.flush()
@@ -310,6 +339,8 @@ def register_arrival(db: Session, item: Arrival, *, refresh: bool = False) -> Re
         found = _find_existing(db, item, idempotency)
         if found is None:
             raise
+        _remember_identity(found, item)
+        db.flush()
         return RegisterResult(found, created=False, updated=False)
     return RegisterResult(row, created=True, updated=False)
 

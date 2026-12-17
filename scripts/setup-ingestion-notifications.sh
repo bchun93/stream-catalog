@@ -117,7 +117,7 @@ raw, queue_arn, prefix, path = sys.argv[1:]
 try:
     config = json.loads(raw) if raw.strip() else {}
 except json.JSONDecodeError:
-    config = {}
+    raise SystemExit("Bucket notification configuration was not JSON. Not changing it.")
 if not isinstance(config, dict):
     config = {}
 queues = [item for item in config.get("QueueConfigurations", []) if isinstance(item, dict)]
