@@ -17,12 +17,15 @@ from app.models import (  # noqa: F401 — register metadata for create_all
     DeliveryPackage,
     DeliveryPackageTitle,
     DeliveryProfile,
+    InboundPackage,
+    IngestionEvent,
 )
 from app.routers import (
     artwork_ai,
     delivery,
     diagnostics,
     ingest,
+    ingestion,
     media_assets,
     metadata,
     metadata_config,
@@ -30,6 +33,7 @@ from app.routers import (
     storage,
     titles,
 )
+from app.services.ingestion_worker import start_ingestion_worker, stop_ingestion_worker
 from app.seed import seed
 
 
@@ -90,7 +94,9 @@ async def lifespan(app: FastAPI):
             seed()
         except Exception as exc:
             logger.warning("Startup seed skipped: %s", exc)
+    start_ingestion_worker()
     yield
+    stop_ingestion_worker()
 
 
 app = FastAPI(
@@ -152,6 +158,7 @@ async def unhandled_exception(request: Request, exc: Exception):
 api = settings.api_prefix
 app.include_router(diagnostics.router, prefix=api)
 app.include_router(ingest.router, prefix=api)
+app.include_router(ingestion.router, prefix=api)
 app.include_router(storage.router, prefix=api)
 app.include_router(metadata.router, prefix=api)
 app.include_router(metadata_config.router, prefix=api)

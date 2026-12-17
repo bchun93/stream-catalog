@@ -61,6 +61,12 @@ const FLOWS = [
     detail: "Browse, upload, and ingest jobs are open to anyone who can reach the API.",
   },
   {
+    name: "Inbound registration",
+    path: "S3 ObjectCreated → SQS → /api/v1/ingestion → Postgres",
+    detail:
+      "Objects under the inbound prefix are registered on their own. The source file stays in place. The Ingestion page polls for arrivals.",
+  },
+  {
     name: "MEC delivery",
     path: "UI → generate package → XML in S3",
     detail: "Package records live in Postgres. Generating MEC XML writes to the ingest bucket.",

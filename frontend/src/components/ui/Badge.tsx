@@ -9,6 +9,7 @@ const STATUS_STYLES: Record<string, string> = {
   ready: "status-published",
   delivered: "status-scheduled",
   failed: "status-failed",
+  registered: "status-published",
 };
 
 interface StatusBadgeProps {
