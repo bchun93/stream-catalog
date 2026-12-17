@@ -15,6 +15,7 @@ import { MetadataConfigPage } from "./pages/MetadataConfigPage";
 import { StoragePage } from "./pages/StoragePage";
 import { TitlesPage } from "./pages/TitlesPage";
 import { UploadPage } from "./pages/UploadPage";
+import { IngestionPage } from "./pages/IngestionPage";
 
 export default function App() {
   const [navOpen, setNavOpen] = useState(false);
@@ -71,6 +72,7 @@ export default function App() {
               <Route path="/assets/:assetId" element={<AssetDetailPage />} />
               <Route path="/delivery" element={<DeliveryPage />} />
               <Route path="/upload" element={<UploadPage />} />
+              <Route path="/ingestion" element={<IngestionPage />} />
               <Route path="/storage" element={<StoragePage />} />
               <Route path="/ai-training" element={<AITrainingPage />} />
               <Route path="/architecture" element={<ArchitecturePage />} />

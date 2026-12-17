@@ -589,6 +589,32 @@ export interface PictureQcReport {
   findings: RekognitionDetection[];
 }
 
+export interface IngestionEvent {
+  id: number;
+  filename: string;
+  storage_uri: string;
+  object_key: string;
+  size_bytes: number | null;
+  event_time: string | null;
+  version_id: string | null;
+  status: "registered" | "failed" | string;
+  package_name: string | null;
+  package_prefix: string | null;
+  error_message: string | null;
+  source: string;
+}
+
+export interface IngestionScanResult {
+  registered: number;
+  already_recorded: number;
+  skipped: number;
+  truncated: boolean;
+}
+
+export interface IngestionRetryResult {
+  recovered: number;
+}
+
 export const ARTWORK_TYPES: ArtworkType[] = [
   "poster",
   "backdrop",

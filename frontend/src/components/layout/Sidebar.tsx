@@ -3,6 +3,7 @@ import {
   Film,
   FolderOpen,
   HardDrive,
+  Inbox,
   LayoutDashboard,
   Package,
   Upload,
@@ -18,6 +19,7 @@ const NAV_ICONS: Record<string, typeof LayoutDashboard> = {
   "/assets": HardDrive,
   "/delivery": Package,
   "/upload": Upload,
+  "/ingestion": Inbox,
   "/storage": FolderOpen,
 };
 

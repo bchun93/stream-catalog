@@ -14,6 +14,9 @@ import type {
   MetadataSearchResult,
   PackagePresign,
   PictureQcReport,
+  IngestionEvent,
+  IngestionRetryResult,
+  IngestionScanResult,
   RekognitionAnalyzeResponse,
   RekognitionConsumeResult,
   RekognitionDetection,
@@ -743,6 +746,17 @@ export const storageApi = {
       `/storage/objects?${new URLSearchParams({ key, expected_etag: expectedEtag })}`,
       { method: "DELETE" },
     ),
+};
+
+export const ingestionApi = {
+  listEvents: (limit = 200) =>
+    request<IngestionEvent[]>(`/ingestion/events?limit=${limit}`),
+  scan: () =>
+    request<IngestionScanResult>("/ingestion/scan", { method: "POST" }),
+  reprocess: (eventId: number) =>
+    request<IngestionEvent>(`/ingestion/events/${eventId}/reprocess`, { method: "POST" }),
+  retryFailed: () =>
+    request<IngestionRetryResult>("/ingestion/retry-failed", { method: "POST" }),
 };
 
 export function apiBaseUrl(): string {

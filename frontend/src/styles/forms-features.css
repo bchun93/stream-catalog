@@ -2353,3 +2353,37 @@ body.title-preview-open {
     justify-self: center;
   }
 }
+
+.ingestion-live {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 var(--space-3);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.ingestion-notice {
+  margin: 0 0 var(--space-3);
+  color: var(--text);
+}
+
+.ingestion-file {
+  font-weight: 600;
+}
+
+.ingestion-uri,
+.ingestion-error {
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.ingestion-unresolved {
+  color: var(--muted);
+  font-style: italic;
+}
+

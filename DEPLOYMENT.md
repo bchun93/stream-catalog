@@ -80,14 +80,19 @@ For **Upload / S3** on Render, also set:
 | `AWS_SECRET_ACCESS_KEY` | Matching secret |
 | `S3_MUTATION_SECRET` | Random 32+ character server-only secret used to authenticate resumable rename state |
 | `AWS_REGION` | Bucket region (e.g. `ap-northeast-1`) |
+| `INGESTION_SQS_QUEUE_URL` | Queue that receives S3 ObjectCreated events for the inbound prefix. The API drains it in the background. Run `scripts/setup-ingestion-notifications.sh` to create the queue and notification. |
 | `ADMIN_API_KEY` | Unused. Catalog edits, S3, and ingest no longer check it. Safe to delete from Render. |
 
 Without `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (or a working default AWS credential chain / instance role), Upload fails with a credentials error (botocore `Unable to locate credentials`, or Relay’s clearer “AWS credentials are not configured for S3” message).
 
-The IAM identity needs `s3:ListBucket` on the bucket and `s3:GetObject`,
+The IAM identity needs `s3:ListBucket`, `s3:ListBucketVersions`, and `s3:GetObject`
+on the ingest bucket, plus `sqs:ReceiveMessage`, `sqs:DeleteMessage`, and
+`sqs:GetQueueAttributes` on the inbound ingestion queue. It also needs
 `s3:PutObject`, `s3:DeleteObject`, and `s3:AbortMultipartUpload` on the
-configured ingest prefix. Rename uses conditional multipart copy-then-delete,
-supports large objects, and never overwrites an existing key.
+configured ingest prefix for Upload and the S3 browser. Rename uses conditional
+multipart copy-then-delete, supports large objects, and never overwrites an
+existing key. Inbound registration only lists and heads objects; it does not
+delete or move them.
 Generate `S3_MUTATION_SECRET` with `openssl rand -hex 32`; changing it while a
 rename is partially complete prevents automatic reconciliation of that rename.
 

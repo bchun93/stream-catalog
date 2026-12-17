@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     rekognition_consumer_secret: str | None = Field(
         default=None, validation_alias="REKOGNITION_CONSUMER_SECRET"
     )
+    ingestion_sqs_queue_url: str | None = Field(
+        default=None, validation_alias="INGESTION_SQS_QUEUE_URL"
+    )
 
     @field_validator("database_url", mode="before")
     @classmethod
