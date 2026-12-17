@@ -59,10 +59,13 @@ def get_events(
 
 
 @router.post("/scan", response_model=IngestionScanRead)
-def scan_existing(db: Session = Depends(get_db)) -> IngestionScanRead:
+def scan_existing(
+    continuation_token: str | None = Query(default=None, max_length=2048),
+    db: Session = Depends(get_db),
+) -> IngestionScanRead:
     try:
         required_bucket()
-        result = scan_inbound(db)
+        result = scan_inbound(db, continuation_token=continuation_token)
     except (IngestionConfigError, ValueError, RuntimeError) as exc:
         raise _config_error(exc) from exc
     except ClientError as exc:
@@ -75,6 +78,7 @@ def scan_existing(db: Session = Depends(get_db)) -> IngestionScanRead:
         already_recorded=result.already_recorded,
         skipped=result.skipped,
         truncated=result.truncated,
+        continuation_token=result.continuation_token,
     )
 
 
@@ -92,10 +96,10 @@ def reprocess(event_id: int, db: Session = Depends(get_db)) -> IngestionEventRea
 @router.post("/retry-failed", response_model=IngestionRetryRead)
 def retry_failed_events(db: Session = Depends(get_db)) -> IngestionRetryRead:
     try:
-        recovered = retry_failed(db)
+        recovered, remaining = retry_failed(db)
     except (IngestionConfigError, ValueError, RuntimeError) as exc:
         raise _config_error(exc) from exc
-    return IngestionRetryRead(recovered=recovered)
+    return IngestionRetryRead(recovered=recovered, remaining=remaining)
 
 
 @router.post("/drain", response_model=IngestionDrainRead)
@@ -104,6 +108,9 @@ def drain_once(max_messages: int = Query(default=10, ge=1, le=10)) -> IngestionD
         stats = drain_ingestion_queue(max_messages=max_messages, wait_time_seconds=0)
     except IngestionQueueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ClientError as exc:
+        logger.exception("Ingestion queue drain failed")
+        raise HTTPException(status_code=502, detail="Could not read the ingestion queue.") from exc
     return IngestionDrainRead(
         received=stats.received,
         deleted=stats.deleted,

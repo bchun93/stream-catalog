@@ -63,11 +63,11 @@ DLQ_ARN="$(aws_cli sqs get-queue-attributes --queue-url "$DLQ_URL" --attribute-n
 
 ATTR_FILE="$(mktemp)"
 NOTIF_FILE="$(mktemp)"
-trap 'rm -f "$ATTR_FILE" "$NOTIF_FILE"' EXIT
+trap 'rm -f "$ATTR_FILE" "$NOTIF_FILE" "$ERR_FILE"' EXIT
 
-python3 - "$QUEUE_ARN" "$DLQ_ARN" "$BUCKET" "$ATTR_FILE" <<'PY'
+python3 - "$QUEUE_ARN" "$DLQ_ARN" "$BUCKET" "$ACCOUNT_ID" "$ATTR_FILE" <<'PY'
 import json, sys
-queue_arn, dlq_arn, bucket, path = sys.argv[1:]
+queue_arn, dlq_arn, bucket, account_id, path = sys.argv[1:]
 policy = {
     "Version": "2012-10-17",
     "Statement": [
@@ -77,7 +77,10 @@ policy = {
             "Principal": {"Service": "s3.amazonaws.com"},
             "Action": "sqs:SendMessage",
             "Resource": queue_arn,
-            "Condition": {"ArnLike": {"aws:SourceArn": f"arn:aws:s3:::{bucket}"}},
+            "Condition": {
+                "ArnLike": {"aws:SourceArn": f"arn:aws:s3:::{bucket}"},
+                "StringEquals": {"aws:SourceAccount": account_id},
+            },
         }
     ],
 }
@@ -94,7 +97,20 @@ PY
 
 aws_cli sqs set-queue-attributes --queue-url "$QUEUE_URL" --attributes "file://${ATTR_FILE}"
 
-EXISTING="$(aws_cli s3api get-bucket-notification-configuration --bucket "$BUCKET" 2>/dev/null || echo '{}')"
+ERR_FILE="$(mktemp)"
+EXISTING=""
+set +e
+EXISTING="$(aws_cli s3api get-bucket-notification-configuration --bucket "$BUCKET" --output json 2>"$ERR_FILE")"
+READ_STATUS=$?
+set -e
+if [[ "$READ_STATUS" -ne 0 ]]; then
+  echo "Could not read the bucket notification configuration. Not changing it." >&2
+  cat "$ERR_FILE" >&2
+  exit 1
+fi
+if [[ -z "${EXISTING//[[:space:]]/}" ]]; then
+  EXISTING='{}'
+fi
 python3 - "$EXISTING" "$QUEUE_ARN" "$INBOUND_PREFIX" "$NOTIF_FILE" <<'PY'
 import json, sys
 raw, queue_arn, prefix, path = sys.argv[1:]

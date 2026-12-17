@@ -117,8 +117,7 @@ Render was building from the repo root but looking for `Dockerfile` there. The r
 | `VITE_API_URL` | `https://stream-catalog.onrender.com` (your Render URL, no trailing slash) |
 
 Do **not** add `ADMIN_API_KEY` as a `VITE_*` Amplify variable: Vite embeds
-those values in public JavaScript. The UI prompts for the Render admin key at
-runtime and keeps it only in the current browser tab.
+those values in public JavaScript. The catalog UI does not ask for an admin key.
 
 4. Deploy. Build **fails** if `VITE_API_URL` is missing (by design).
 

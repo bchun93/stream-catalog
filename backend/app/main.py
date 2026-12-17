@@ -94,8 +94,7 @@ async def lifespan(app: FastAPI):
             seed()
         except Exception as exc:
             logger.warning("Startup seed skipped: %s", exc)
-    if app.state.db_ready:
-        start_ingestion_worker()
+    start_ingestion_worker()
     yield
     stop_ingestion_worker()
 

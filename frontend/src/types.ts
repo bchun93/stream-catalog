@@ -609,10 +609,12 @@ export interface IngestionScanResult {
   already_recorded: number;
   skipped: number;
   truncated: boolean;
+  continuation_token: string | null;
 }
 
 export interface IngestionRetryResult {
   recovered: number;
+  remaining: number;
 }
 
 export const ARTWORK_TYPES: ArtworkType[] = [

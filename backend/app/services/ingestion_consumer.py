@@ -110,8 +110,12 @@ def apply_record(db: Session, record: dict) -> str:
         root = require_inbound_root()
         bucket = required_bucket()
     except (IngestionConfigError, ValueError):
+        logger.warning(
+            "Inbound registration is not configured. The message stays on the queue."
+        )
         return "retry"
     if arrival.bucket != bucket or not placement_for_key(arrival.object_key, root).inside:
+        logger.info("Skipping ingestion event outside the inbound prefix: %s", arrival.object_key)
         return "ack"
     try:
         result = register_arrival(db, arrival)

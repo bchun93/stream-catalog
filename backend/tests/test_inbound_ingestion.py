@@ -30,30 +30,21 @@ def _client_error(code: str) -> ClientError:
 
 
 class RecordingS3:
-    def __init__(self, versions=None, objects=None, head=None, deny_versions=False):
-        self.versions = versions or []
+    def __init__(self, objects=None, head=None, pages=None):
         self.objects = objects or []
         self.head = head or {}
-        self.deny_versions = deny_versions
-        self.calls: list[str] = []
+        self.pages = pages
+        self.calls: list = []
 
-    def get_paginator(self, name):
-        self.calls.append(name)
-        owner = self
-
-        class Paginator:
-            def paginate(self, **_kwargs):
-                if name == "list_object_versions":
-                    if owner.deny_versions:
-                        raise _client_error("AccessDenied")
-                    yield {"Versions": owner.versions}
-                    return
-                yield {"Contents": owner.objects}
-
-        return Paginator()
+    def list_objects_v2(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.pages is not None:
+            token = kwargs.get("ContinuationToken")
+            return self.pages.get(token, {"Contents": [], "IsTruncated": False})
+        return {"Contents": self.objects, "IsTruncated": False}
 
     def head_object(self, **kwargs):
-        self.calls.append(f"head:{kwargs.get('Key')}")
+        self.calls.append(("head", kwargs.get("Key")))
         if self.head.get("error"):
             raise _client_error(self.head["error"])
         return dict(self.head)
@@ -201,34 +192,22 @@ class InboundIngestionTests(unittest.TestCase):
 
     def test_scan_registers_current_objects_and_is_safe_to_repeat(self):
         client = RecordingS3(
-            versions=[
+            objects=[
                 {
                     "Key": f"{ROOT}/Orbit Notes/feature.mov",
                     "Size": 100,
                     "ETag": '"m1"',
-                    "VersionId": "ver-1",
-                    "IsLatest": True,
                     "LastModified": datetime(2026, 12, 16, tzinfo=timezone.utc),
                 },
                 {
                     "Key": f"{ROOT}/Orbit Notes/",
                     "Size": 0,
                     "ETag": '"dir"',
-                    "IsLatest": True,
-                },
-                {
-                    "Key": f"{ROOT}/Orbit Notes/old.mov",
-                    "Size": 5,
-                    "ETag": '"old"',
-                    "VersionId": "ver-old",
-                    "IsLatest": False,
                 },
                 {
                     "Key": f"{ROOT}/loose.txt",
                     "Size": 4,
                     "ETag": '"l"',
-                    "VersionId": "null",
-                    "IsLatest": True,
                 },
             ]
         )
@@ -239,12 +218,28 @@ class InboundIngestionTests(unittest.TestCase):
         try:
             first = scan_inbound(self.db)
             second = scan_inbound(self.db)
+            versioned = register_arrival(
+                self.db,
+                Arrival(
+                    BUCKET,
+                    f"{ROOT}/Orbit Notes/feature.mov",
+                    100,
+                    None,
+                    "ver-1",
+                    "m1",
+                    "seq-feature",
+                    "notification",
+                ),
+            )
+            self.db.commit()
         finally:
             ingestion_service.s3_client = original
         self.assertEqual(first.registered, 2)
         self.assertEqual(first.skipped, 1)
+        self.assertFalse(first.truncated)
         self.assertEqual(second.registered, 0)
         self.assertEqual(second.already_recorded, 2)
+        self.assertFalse(versioned.created)
         rows = self.db.query(IngestionEvent).all()
         self.assertEqual(len(rows), 2)
         feature = next(row for row in rows if row.filename == "feature.mov")
@@ -253,33 +248,77 @@ class InboundIngestionTests(unittest.TestCase):
         loose = next(row for row in rows if row.filename == "loose.txt")
         self.assertIsNone(loose.package_id)
         self.assertIsNone(loose.version_id)
-        self.assertNotIn("delete_object", client.calls)
+        self.assertTrue(all(isinstance(call, dict) for call in client.calls))
 
-    def test_scan_falls_back_when_version_listing_is_denied(self):
+    def test_scan_continues_from_the_previous_page(self):
+        first_key = f"{ROOT}/Pkg/a.txt"
+        second_key = f"{ROOT}/Pkg/b.txt"
         client = RecordingS3(
-            deny_versions=True,
-            objects=[
-                {
-                    "Key": f"{ROOT}/Pkg/a.txt",
-                    "Size": 1,
-                    "ETag": '"z"',
-                    "LastModified": datetime(2026, 12, 16, tzinfo=timezone.utc),
-                }
-            ],
+            pages={
+                None: {
+                    "Contents": [{"Key": first_key, "Size": 1, "ETag": '"a"'}],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-2",
+                },
+                "page-2": {
+                    "Contents": [{"Key": second_key, "Size": 2, "ETag": '"b"'}],
+                    "IsTruncated": False,
+                },
+            }
         )
         from app.services import ingestion_service
 
         original = ingestion_service.s3_client
         ingestion_service.s3_client = lambda: client
         try:
-            result = scan_inbound(self.db)
+            first = scan_inbound(self.db)
+            second = scan_inbound(self.db, continuation_token=first.continuation_token)
         finally:
             ingestion_service.s3_client = original
-        self.assertEqual(result.registered, 1)
-        self.assertIn("list_object_versions", client.calls)
-        self.assertIn("list_objects_v2", client.calls)
+        self.assertTrue(first.truncated)
+        self.assertEqual(first.continuation_token, "page-2")
+        self.assertEqual(first.registered, 1)
+        self.assertEqual(second.registered, 1)
+        self.assertFalse(second.truncated)
+        names = {row.filename for row in self.db.query(IngestionEvent).all()}
+        self.assertEqual(names, {"a.txt", "b.txt"})
+        self.assertEqual(client.calls[1]["ContinuationToken"], "page-2")
 
-    def test_reprocess_refreshes_metadata_without_removing_the_object(self):
+    def test_same_sequencer_on_different_keys_registers_both(self):
+        register_arrival(
+            self.db,
+            Arrival(BUCKET, f"{ROOT}/Pkg/a.txt", 1, None, None, "e1", "same-seq", "notification"),
+        )
+        second = register_arrival(
+            self.db,
+            Arrival(BUCKET, f"{ROOT}/Pkg/b.txt", 1, None, None, "e2", "same-seq", "notification"),
+        )
+        self.db.commit()
+        self.assertTrue(second.created)
+        self.assertEqual(self.db.query(IngestionEvent).count(), 2)
+
+    def test_reprocess_keeps_a_registered_row_when_the_head_fails(self):
+        registered = register_arrival(
+            self.db,
+            Arrival(BUCKET, f"{ROOT}/Pkg/a.txt", 1, None, "v1", "old", "seq", "notification"),
+        )
+        self.db.commit()
+        client = RecordingS3(head={"error": "NotFound"})
+        from app.services import ingestion_service
+
+        original = ingestion_service.s3_client
+        ingestion_service.s3_client = lambda: client
+        try:
+            with self.assertRaises(RuntimeError):
+                reprocess_event(self.db, registered.row.id)
+        finally:
+            ingestion_service.s3_client = original
+        self.db.expire_all()
+        row = self.db.get(IngestionEvent, registered.row.id)
+        self.assertEqual(row.status, ArrivalStatus.REGISTERED)
+        self.assertEqual(row.etag, "old")
+
+    def test_reprocess_refreshes_a_failed_row_without_removing_the_object(self):
         registered = register_arrival(
             self.db,
             Arrival(BUCKET, f"{ROOT}/Pkg/a.txt", 1, None, "v1", "old", "seq", "notification"),
@@ -308,7 +347,7 @@ class InboundIngestionTests(unittest.TestCase):
         self.assertEqual(row.etag, "new")
         self.assertIsNone(row.error_message)
         self.assertEqual(self.db.query(IngestionEvent).count(), 1)
-        self.assertTrue(any(call.startswith("head:") for call in client.calls))
+        self.assertTrue(any(isinstance(call, tuple) and call[0] == "head" for call in client.calls))
 
     def test_missing_prefix_refuses_to_register(self):
         settings.ingest_s3_prefix = ""
@@ -427,6 +466,7 @@ class IngestionQueueTests(unittest.TestCase):
             row = db.query(IngestionEvent).one()
             self.assertEqual(row.status, ArrivalStatus.FAILED)
             self.assertEqual(row.error_message, "Registration failed.")
+            self.assertEqual(row.package.folder_name, "Pkg")
         finally:
             db.close()
 

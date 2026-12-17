@@ -10,17 +10,17 @@ import hashlib
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterator
 
 from botocore.exceptions import ClientError
+from sqlalchemy import nullslast
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.config import settings
 from app.models.inbound_ingestion import ArrivalStatus, InboundPackage, IngestionEvent
 from app.services.s3_service import required_bucket, s3_client, settings_root_prefix, storage_uri
 
-SCAN_MAX_OBJECTS = 10_000
+SCAN_PAGE_SIZE = 1000
+RETRY_BATCH_SIZE = 100
 
 
 class IngestionConfigError(RuntimeError):
@@ -67,6 +67,7 @@ class ScanResult:
     already_recorded: int = 0
     skipped: int = 0
     truncated: bool = False
+    continuation_token: str | None = None
 
 
 def require_inbound_root() -> str:
@@ -149,28 +150,50 @@ def _find_existing(db: Session, item: Arrival, idempotency: str) -> IngestionEve
             db.query(IngestionEvent)
             .filter(
                 IngestionEvent.bucket == item.bucket,
+                IngestionEvent.object_key == item.object_key,
                 IngestionEvent.sequencer == item.sequencer,
             )
-            .one_or_none()
+            .order_by(IngestionEvent.id.asc())
+            .first()
         )
         if row is not None:
             return row
     version = normalize_version_id(item.version_id)
     tag = normalize_etag(item.etag)
-    if version or tag:
-        query = db.query(IngestionEvent).filter(
-            IngestionEvent.bucket == item.bucket,
-            IngestionEvent.object_key == item.object_key,
+    if tag:
+        rows = (
+            db.query(IngestionEvent)
+            .filter(
+                IngestionEvent.bucket == item.bucket,
+                IngestionEvent.object_key == item.object_key,
+                IngestionEvent.etag == tag,
+            )
+            .order_by(IngestionEvent.id.asc())
+            .all()
         )
         if version:
-            query = query.filter(IngestionEvent.version_id == version)
-        else:
-            query = query.filter(IngestionEvent.version_id.is_(None))
-        if tag:
-            query = query.filter(IngestionEvent.etag == tag)
-        else:
-            query = query.filter(IngestionEvent.etag.is_(None))
-        row = query.one_or_none()
+            for row in rows:
+                if row.version_id == version:
+                    return row
+            for row in rows:
+                if row.version_id is None:
+                    return row
+        elif rows:
+            for row in rows:
+                if row.version_id is None:
+                    return row
+            return rows[0]
+    elif version:
+        row = (
+            db.query(IngestionEvent)
+            .filter(
+                IngestionEvent.bucket == item.bucket,
+                IngestionEvent.object_key == item.object_key,
+                IngestionEvent.version_id == version,
+            )
+            .order_by(IngestionEvent.id.asc())
+            .first()
+        )
         if row is not None:
             return row
     return (
@@ -249,13 +272,16 @@ def register_arrival(db: Session, item: Arrival, *, refresh: bool = False) -> Re
     existing = _find_existing(db, item, idempotency)
     package = _package_for(db, place.folder, root)
     if existing is not None:
+        version = normalize_version_id(item.version_id)
+        if version and not existing.version_id:
+            existing.version_id = version
+        if item.sequencer and not existing.sequencer:
+            existing.sequencer = item.sequencer
         if existing.status == ArrivalStatus.FAILED or refresh:
             _fill(existing, item, package)
             db.flush()
             return RegisterResult(existing, created=False, updated=True)
-        if item.sequencer and not existing.sequencer:
-            existing.sequencer = item.sequencer
-            db.flush()
+        db.flush()
         return RegisterResult(existing, created=False, updated=False)
 
     row = IngestionEvent(
@@ -293,12 +319,14 @@ def mark_failed(db: Session, item: Arrival, message: str) -> IngestionEvent | No
     try:
         root = require_inbound_root()
         expected_bucket = required_bucket()
-    except IngestionConfigError:
+    except (IngestionConfigError, ValueError):
         return None
     if item.bucket != expected_bucket:
         return None
-    if not placement_for_key(item.object_key, root).inside:
+    place = placement_for_key(item.object_key, root)
+    if not place.inside:
         return None
+    package = _package_for(db, place.folder, root)
     idempotency = identity_key(
         bucket=item.bucket,
         object_key=item.object_key,
@@ -313,6 +341,8 @@ def mark_failed(db: Session, item: Arrival, message: str) -> IngestionEvent | No
             return row
         row.status = ArrivalStatus.FAILED
         row.error_message = text
+        row.package_id = package.id if package is not None else None
+        row.package = package
         row.updated_at = datetime.now(timezone.utc)
         db.flush()
         return row
@@ -330,6 +360,7 @@ def mark_failed(db: Session, item: Arrival, message: str) -> IngestionEvent | No
         status=ArrivalStatus.FAILED,
         error_message=text,
         source=item.source,
+        package_id=package.id if package is not None else None,
     )
     try:
         with db.begin_nested():
@@ -346,82 +377,63 @@ def list_events(db: Session, *, limit: int = 200) -> list[IngestionEvent]:
     return (
         db.query(IngestionEvent)
         .options(joinedload(IngestionEvent.package))
-        .order_by(IngestionEvent.id.desc())
+        .order_by(nullslast(IngestionEvent.event_time.desc()), IngestionEvent.id.desc())
         .limit(capped)
         .all()
     )
 
 
-def _iter_current_objects(client, bucket: str, prefix: str) -> Iterator[ListedObject]:
-    started = False
-    try:
-        paginator = client.get_paginator("list_object_versions")
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            started = True
-            for ver in page.get("Versions") or []:
-                if ver.get("IsLatest") is False:
-                    continue
-                key = ver.get("Key")
-                if not isinstance(key, str):
-                    continue
-                yield ListedObject(
-                    key=key,
-                    size_bytes=ver.get("Size"),
-                    etag=ver.get("ETag"),
-                    version_id=ver.get("VersionId"),
-                    last_modified=ver.get("LastModified"),
-                )
-        return
-    except ClientError as exc:
-        if started:
-            raise
-        error = getattr(exc, "response", {}).get("Error", {})
-        code = str(error.get("Code") or "")
-        if code not in {"AccessDenied", "NotImplemented", "MethodNotAllowed", "InvalidRequest"}:
-            raise
-
-    paginator = client.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        for obj in page.get("Contents") or []:
-            key = obj.get("Key")
-            if not isinstance(key, str):
-                continue
-            yield ListedObject(
-                key=key,
-                size_bytes=obj.get("Size"),
-                etag=obj.get("ETag"),
-                version_id=None,
-                last_modified=obj.get("LastModified"),
-            )
+def _listed_object(obj: dict) -> ListedObject | None:
+    key = obj.get("Key")
+    if not isinstance(key, str):
+        return None
+    size = obj.get("Size")
+    etag = obj.get("ETag")
+    modified = obj.get("LastModified")
+    return ListedObject(
+        key=key,
+        size_bytes=size if isinstance(size, int) else None,
+        etag=etag if isinstance(etag, str) else None,
+        version_id=None,
+        last_modified=modified if isinstance(modified, datetime) else None,
+    )
 
 
-def scan_inbound(db: Session) -> ScanResult:
-    """Register objects already stored under the inbound prefix. Does not move them."""
+def scan_inbound(db: Session, *, continuation_token: str | None = None) -> ScanResult:
+    """Register one page of objects already stored under the inbound prefix.
+
+    Pass the previous continuation token to read the next page. Does not move objects.
+    Listing uses ListObjectsV2, which returns current objects only, so a scan cannot
+    walk historical versions. A later notification fills in the version id.
+    """
     root = require_inbound_root()
     bucket = required_bucket()
     prefix = f"{root}/"
     client = s3_client()
+    kwargs: dict = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": SCAN_PAGE_SIZE}
+    token = (continuation_token or "").strip()
+    if token:
+        kwargs["ContinuationToken"] = token
+    page = client.list_objects_v2(**kwargs)
     result = ScanResult()
-    seen = 0
-    for obj in _iter_current_objects(client, bucket, prefix):
-        if obj.key.endswith("/"):
+    for obj in page.get("Contents") or []:
+        if not isinstance(obj, dict):
+            continue
+        listed = _listed_object(obj)
+        if listed is None or listed.key.endswith("/"):
             result.skipped += 1
             continue
-        seen += 1
-        if seen > SCAN_MAX_OBJECTS:
-            result.truncated = True
-            break
         arrival = Arrival(
             bucket=bucket,
-            object_key=obj.key,
-            size_bytes=obj.size_bytes if isinstance(obj.size_bytes, int) else None,
-            event_time=obj.last_modified if isinstance(obj.last_modified, datetime) else None,
-            version_id=obj.version_id if isinstance(obj.version_id, str) else None,
-            etag=obj.etag if isinstance(obj.etag, str) else None,
+            object_key=listed.key,
+            size_bytes=listed.size_bytes,
+            event_time=listed.last_modified,
+            version_id=None,
+            etag=listed.etag,
             sequencer=None,
             source="scan",
         )
-        place = placement_for_key(obj.key, root)
+        place = placement_for_key(listed.key, root)
         if not place.inside:
             result.skipped += 1
             continue
@@ -430,6 +442,9 @@ def scan_inbound(db: Session) -> ScanResult:
             result.registered += 1
         else:
             result.already_recorded += 1
+    next_token = page.get("NextContinuationToken")
+    result.truncated = bool(page.get("IsTruncated")) and isinstance(next_token, str) and bool(next_token)
+    result.continuation_token = next_token if result.truncated else None
     db.commit()
     return result
 
@@ -448,6 +463,8 @@ def reprocess_event(db: Session, event_id: int) -> IngestionEvent:
     except ClientError as exc:
         error = getattr(exc, "response", {}).get("Error", {})
         code = str(error.get("Code") or "HeadObjectFailed")
+        if row.status == ArrivalStatus.REGISTERED:
+            raise RuntimeError(f"Could not read the source object ({code}).") from exc
         row.status = ArrivalStatus.FAILED
         row.error_message = f"Could not read the source object ({code})."
         row.updated_at = datetime.now(timezone.utc)
@@ -472,11 +489,13 @@ def reprocess_event(db: Session, event_id: int) -> IngestionEvent:
     return recorded.row
 
 
-def retry_failed(db: Session) -> int:
+def retry_failed(db: Session) -> tuple[int, int]:
     failed_ids = [
         row_id
         for (row_id,) in db.query(IngestionEvent.id)
         .filter(IngestionEvent.status == ArrivalStatus.FAILED)
+        .order_by(IngestionEvent.id.asc())
+        .limit(RETRY_BATCH_SIZE)
         .all()
     ]
     recovered = 0
@@ -484,4 +503,9 @@ def retry_failed(db: Session) -> int:
         row = reprocess_event(db, event_id)
         if row.status == ArrivalStatus.REGISTERED:
             recovered += 1
-    return recovered
+    remaining = (
+        db.query(IngestionEvent)
+        .filter(IngestionEvent.status == ArrivalStatus.FAILED)
+        .count()
+    )
+    return recovered, remaining

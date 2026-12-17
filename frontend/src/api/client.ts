@@ -751,8 +751,12 @@ export const storageApi = {
 export const ingestionApi = {
   listEvents: (limit = 200) =>
     request<IngestionEvent[]>(`/ingestion/events?limit=${limit}`),
-  scan: () =>
-    request<IngestionScanResult>("/ingestion/scan", { method: "POST" }),
+  scan: (continuationToken?: string | null) => {
+    const query = new URLSearchParams();
+    if (continuationToken) query.set("continuation_token", continuationToken);
+    const suffix = query.toString() ? `?${query}` : "";
+    return request<IngestionScanResult>(`/ingestion/scan${suffix}`, { method: "POST" });
+  },
   reprocess: (eventId: number) =>
     request<IngestionEvent>(`/ingestion/events/${eventId}/reprocess`, { method: "POST" }),
   retryFailed: () =>

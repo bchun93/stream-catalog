@@ -25,10 +25,12 @@ class IngestionScanRead(BaseModel):
     already_recorded: int
     skipped: int
     truncated: bool
+    continuation_token: str | None = None
 
 
 class IngestionRetryRead(BaseModel):
     recovered: int
+    remaining: int
 
 
 class IngestionDrainRead(BaseModel):

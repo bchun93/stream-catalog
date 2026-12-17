@@ -41,6 +41,7 @@ export function IngestionPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [scanToken, setScanToken] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [reprocessingId, setReprocessingId] = useState<number | null>(null);
   const requestId = useRef(0);
@@ -60,7 +61,7 @@ export function IngestionPage() {
       if (initial || !hasEvents.current) setError(message);
       else setNotice(message);
     } finally {
-      if (initial && id === requestId.current) setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, []);
 
@@ -75,14 +76,23 @@ export function IngestionPage() {
   async function scan() {
     setScanning(true);
     setNotice(null);
+    let token = scanToken;
+    let registered = 0;
+    let already = 0;
+    let pages = 0;
     try {
-      const result = await ingestionApi.scan();
-      const extra = result.truncated
-        ? " The scan stopped at the first 10,000 files. Run it again for the rest."
-        : "";
+      do {
+        const result = await ingestionApi.scan(token);
+        registered += result.registered;
+        already += result.already_recorded;
+        token = result.truncated ? result.continuation_token : null;
+        pages += 1;
+      } while (token && pages < 20);
+      setScanToken(token);
+      const more = token ? " Scan again to continue with the rest of the prefix." : "";
       setNotice(
-        `Registered ${result.registered} file${result.registered === 1 ? "" : "s"}. ` +
-          `${result.already_recorded} already recorded.${extra}`,
+        `Registered ${registered} file${registered === 1 ? "" : "s"}. ` +
+          `${already} already recorded.${more}`,
       );
       await load(false);
     } catch (err) {
@@ -97,10 +107,12 @@ export function IngestionPage() {
     setNotice(null);
     try {
       const result = await ingestionApi.retryFailed();
+      const more =
+        result.remaining > 0 ? ` ${result.remaining} failed arrival${result.remaining === 1 ? "" : "s"} still need a retry.` : "";
       setNotice(
         result.recovered === 0
-          ? "No failed arrivals were recovered."
-          : `Recovered ${result.recovered} failed arrival${result.recovered === 1 ? "" : "s"}.`,
+          ? `No failed arrivals were recovered.${more}`
+          : `Recovered ${result.recovered} failed arrival${result.recovered === 1 ? "" : "s"}.${more}`,
       );
       await load(false);
     } catch (err) {
@@ -134,7 +146,7 @@ export function IngestionPage() {
               {retrying ? "Retrying…" : "Retry failed"}
             </Button>
             <Button variant="primary" onClick={() => void scan()} disabled={scanning || retrying}>
-              {scanning ? "Scanning…" : "Scan existing files"}
+              {scanning ? "Scanning…" : scanToken ? "Continue scan" : "Scan existing files"}
             </Button>
           </>
         }
@@ -149,8 +161,8 @@ export function IngestionPage() {
       {error && <div className="error-banner" role="alert">{error}</div>}
 
       {loading ? (
-        <TableSkeleton rows={6} cols={6} />
-      ) : events.length === 0 ? (
+        <TableSkeleton rows={6} cols={7} />
+      ) : error && events.length === 0 ? null : events.length === 0 ? (
         <EmptyState
           icon={Inbox}
           title="No files registered yet"
